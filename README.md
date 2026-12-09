@@ -1,5 +1,7 @@
 # `kimino-agent` — Local-First Personal AI Butler & Coding Chief-of-Staff
 
+**English** | [简体中文](./README.zh-CN.md)
+
 Local-first, always-on personal AI butler and digital chief-of-staff powered by the **`Cordis`** microkernel and **`@mariozechner/pi-ai`**.
 
 `kimino-agent` features a **Customizable Soul & Dual-Form Avatar Presence** engine (`templates/vault/soul/SOUL.md` — binding any local custom reaction sticker pack via `portraitDir` and pixel desktop-avatar state pack via `pixelAvatarDir`), managing your **persona & evolving memory, multi-channel IM presence (Feishu, Telegram, WeChat Official QR, QQ Official Bot), personal knowledge vault (`Markdown + SQLite FTS5 & sqlite-vec`), todos, IMAP email & CalDAV calendars, and ACG/recurring subscriptions**, while delegating heavy engineering tasks to **`agy` (Antigravity)**, **`codex`**, and **`cc` (Claude Code)** inside isolated `git worktree` sandboxes.
