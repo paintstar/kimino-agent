@@ -1,0 +1,37 @@
+{
+  "name": "@kimino/ai",
+  "version": "0.1.0",
+  "private": true,
+  "description": "@mariozechner/pi-ai 3-slot LLM router, local M4 EmbeddingService, and SpeechService",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --emitDeclarationOnly && tsc -p tsconfig.test.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@kimino/core": "workspace:*",
+    "@mariozechner/pi-ai": "^0.73.1",
+    "cordis": "^4.0.0-rc.15",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.4",
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.12"
+  }
+}

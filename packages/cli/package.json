@@ -1,0 +1,60 @@
+{
+  "name": "@kimino/cli",
+  "version": "0.1.0",
+  "private": true,
+  "description": "kimino headless CLI, daemon runner, launchd installer, QR login, and task inspector",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "bin": {
+    "kimino": "./dist/index.js"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --emitDeclarationOnly",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@kimino/ai": "workspace:*",
+    "@kimino/channel-feishu": "workspace:*",
+    "@kimino/channel-qq-official": "workspace:*",
+    "@kimino/channel-telegram": "workspace:*",
+    "@kimino/channel-weixin-official": "workspace:*",
+    "@kimino/core": "workspace:*",
+    "@kimino/pim-cal-caldav": "workspace:*",
+    "@kimino/pim-mail-imap": "workspace:*",
+    "@kimino/soul": "workspace:*",
+    "@kimino/storage-local": "workspace:*",
+    "@kimino/sub-acg-radar": "workspace:*",
+    "@kimino/sub-billing": "workspace:*",
+    "@kimino/sub-feeds": "workspace:*",
+    "@kimino/worker-driver-agy": "workspace:*",
+    "@kimino/worker-driver-cc": "workspace:*",
+    "@kimino/worker-driver-codex": "workspace:*",
+    "@kimino/worker-supervisor": "workspace:*",
+    "commander": "^15.1.0",
+    "cordis": "^4.0.0-rc.15",
+    "dotenv": "^18.0.10",
+    "qrcode-terminal": "^0.12.0",
+    "yaml": "^2.9.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.4",
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.12",
+    "@types/qrcode-terminal": "^0.12.2"
+  }
+}

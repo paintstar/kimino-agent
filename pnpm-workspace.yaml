@@ -1,0 +1,6 @@
+packages:
+  - 'packages/*'
+  - 'packages/channels/*'
+  - 'packages/pim/*'
+  - 'packages/subscriptions/*'
+  - 'packages/workers/*'

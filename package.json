@@ -1,0 +1,34 @@
+{
+  "name": "kimino-agent",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local-first, always-on personal AI butler and chief-of-staff powered by Cordis",
+  "type": "module",
+  "packageManager": "pnpm@10.20.0",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "build": "pnpm -r build",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r test",
+    "clean": "pnpm -r exec node -e \"fs.rmSync('dist',{recursive:true,force:true})\"",
+    "kimino": "node packages/cli/dist/index.js"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.4",
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.12"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "better-sqlite3",
+      "esbuild",
+      "protobufjs",
+      "sqlite-vec"
+    ],
+    "ignoredBuiltDependencies": [
+      "@google/genai"
+    ]
+  }
+}

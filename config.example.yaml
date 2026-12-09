@@ -1,0 +1,272 @@
+# ==============================================================================
+# kimino-agent Example Configuration (config.example.yaml)
+# Copy to ~/.kimino/config.yaml (or ./config.yaml for local development).
+# Secrets MUST be stored in .env and referenced via ${ENV_VAR} or ${ENV_VAR:-default}.
+# ==============================================================================
+
+timezone: "Asia/Shanghai"
+locale: "zh-CN"
+logLevel: "info"
+
+# 1. Local Vault & Runtime State Paths (~ expands to user home directory)
+paths:
+  vaultDir: "~/kimino-vault"
+  runtimeDir: "~/.kimino"
+  dbPath: "~/.kimino/kimino.db"
+  statePath: "~/.kimino/state.json"
+  sessionsDir: "~/.kimino/sessions"
+  modelsDir: "~/.kimino/models"
+  scratchDir: "~/.kimino/scratch"
+  worktreesDir: "~/.kimino/worktrees"
+
+# 2. Multi-Slot LLM Router (@mariozechner/pi-ai: chat / fast / dream)
+llm:
+  slots:
+    chat:
+      provider: "anthropic"
+      model: "claude-sonnet-4-5"
+      apiKeyEnv: "ANTHROPIC_API_KEY"
+      baseUrl: "${ANTHROPIC_BASE_URL:-}"
+      temperature: 0.6
+      maxTokens: 4096
+    fast:
+      provider: "google"
+      model: "gemini-2.5-flash"
+      apiKeyEnv: "GEMINI_API_KEY"
+      baseUrl: "${GEMINI_BASE_URL:-}"
+      temperature: 0.2
+      maxTokens: 1024
+    dream:
+      provider: "anthropic"
+      model: "claude-sonnet-4-5"
+      apiKeyEnv: "ANTHROPIC_API_KEY"
+      baseUrl: "${ANTHROPIC_BASE_URL:-}"
+      temperature: 0.4
+      maxTokens: 8192
+
+# 3. Vector Embedding Engine (Local Apple Silicon ONNX/CoreML + Cloud Fallback)
+embedding:
+  mode: "local_first"
+  dimensions: 1024
+  local:
+    model: "BAAI/bge-m3"
+    modelDir: "~/.kimino/models/embedding"
+    batchSize: 16
+  cloudFallback:
+    enabled: true
+    provider: "openai"
+    model: "text-embedding-3-small"
+    apiKeyEnv: "OPENAI_API_KEY"
+    baseUrl: "${OPENAI_BASE_URL:-}"
+
+# 4. Speech-to-Text Engine (ffmpeg + whisper.cpp + Cloud STT Fallback)
+speech:
+  mode: "local_first"
+  ffmpegBin: "ffmpeg"
+  local:
+    whisperBin: "whisper-cli"
+    modelPath: "~/.kimino/models/whisper/ggml-large-v3-turbo.bin"
+    language: "auto"
+  cloudFallback:
+    enabled: true
+    provider: "openai"
+    model: "gpt-4o-mini-transcribe"
+    apiKeyEnv: "OPENAI_API_KEY"
+    baseUrl: "${OPENAI_BASE_URL:-}"
+
+# 5. Customizable Soul & Dual-Form Avatar Presence
+soul:
+  name: "Kimino"
+  displayName: "Kimino"
+  writeLock: true
+  nightlyDreamCron: "30 3 * * *"
+  assets:
+    portraitDir: "~/.kimino/assets/portraits"
+    pixelAvatarDir: "~/.kimino/assets/pixel-avatar"
+    stickers:
+      ack_peace: "ack_peace.webp"
+      question_chin: "question_chin.webp"
+      protest_pout: "protest_pout.webp"
+      happy_clap: "happy_clap.webp"
+      gentle_goodnight: "gentle_goodnight.webp"
+      animated_cheer: "animated_cheer.webp"
+
+# 6. Proactive Attention Gate & Anti-Annoyance Policy
+attention:
+  defaultChattiness: 2 # 0=DND, 1=Strict Butler, 2=Balanced Partner, 3=Lively Companion
+  quietHours:
+    enabled: true
+    start: "00:30"
+    end: "08:30"
+  morningBriefingCron: "35 8 * * *"
+  eveningBriefingCron: "30 22 * * *"
+  maxUnansweredCasualCount: 2
+  fallbackChannels:
+    - "feishu"
+    - "weixin-official"
+
+# 7. Physical Outbound Approval Gate
+approval:
+  defaultTtlSeconds: 1800
+  cleanupIntervalSeconds: 60
+
+# 8. Official Omni-Channel IM Gateways
+channels:
+  feishu:
+    enabled: false
+    appId: "${FEISHU_APP_ID:-}"
+    appSecret: "${FEISHU_APP_SECRET:-}"
+    allowedSenderIds: []
+    streamingCards: true
+  telegram:
+    enabled: false
+    botToken: "${TELEGRAM_BOT_TOKEN:-}"
+    allowedSenderIds: []
+    proxyUrl: "${TELEGRAM_PROXY_URL:-}"
+  weixinOfficial:
+    enabled: false
+    sessionFile: "~/.kimino/sessions/weixin-official.json"
+    pollTimeoutMs: 30000
+    allowedSenderIds: []
+  qqOfficial:
+    enabled: false
+    appId: "${QQ_BOT_APP_ID:-}"
+    clientSecret: "${QQ_BOT_CLIENT_SECRET:-}"
+    sandbox: true
+    allowedSenderIds: []
+
+# 9. Multi-Account IMAP Mail Sync (Outbound Send/Delete Gated by ApprovalService)
+mail:
+  enabled: false
+  pollFallbackMinutes: 10
+  accounts:
+    - id: "primary"
+      label: "Personal Inbox"
+      enabled: false
+      email: "${MAIL_PRIMARY_ADDRESS:-}"
+      imap:
+        host: "imap.mail.me.com"
+        port: 993
+        secure: true
+        user: "${MAIL_PRIMARY_USER:-}"
+        password: "${MAIL_PRIMARY_PASSWORD:-}"
+      smtp:
+        host: "smtp.mail.me.com"
+        port: 587
+        secure: false
+        user: "${MAIL_PRIMARY_USER:-}"
+        password: "${MAIL_PRIMARY_PASSWORD:-}"
+      folders:
+        - "INBOX"
+
+# 10. Multi-Calendar CalDAV Bidirectional Sync
+calendar:
+  enabled: false
+  syncIntervalMinutes: 15
+  reminderLeadMinutes: 15
+  providers:
+    - id: "icloud"
+      label: "iCloud Calendar"
+      enabled: false
+      serverUrl: "https://caldav.icloud.com"
+      username: "${CALDAV_ICLOUD_USER:-}"
+      password: "${CALDAV_ICLOUD_APP_PASSWORD:-}"
+      defaultCalendarName: "Personal"
+
+# 11. ACG Official Intelligence Radar (Read-Only Monitoring + DeepLink Assistance)
+acgRadar:
+  enabled: true
+  rsshubBaseUrl: "${RSSHUB_BASE_URL:-http://127.0.0.1:1200}"
+  pollIntervalMinutes: 15
+  codeExpiryTodoLeadHours: 2
+  ticketAlertLeadMinutes: 15
+  games:
+    - game: "wuthering_waves"
+      displayName: "鸣潮"
+      enabled: true
+      currencyName: "星声"
+      bilibiliUid: "1955897084"
+      communitySource: "kurobbs"
+      rssRoutes:
+        - "/bilibili/user/dynamic/1955897084"
+        - "/kurobbs/ww/news"
+    - game: "genshin"
+      displayName: "原神"
+      enabled: true
+      currencyName: "原石"
+      bilibiliUid: "401742377"
+      communitySource: "miyoushe"
+      rssRoutes:
+        - "/bilibili/user/dynamic/401742377"
+        - "/mihoyo/bbs/official/2"
+    - game: "zzz"
+      displayName: "绝区零"
+      enabled: true
+      currencyName: "菲林"
+      bilibiliUid: "1636034895"
+      communitySource: "miyoushe"
+      rssRoutes:
+        - "/bilibili/user/dynamic/1636034895"
+        - "/mihoyo/bbs/official/8"
+    - game: "hsr"
+      displayName: "崩坏：星穹铁道"
+      enabled: true
+      currencyName: "星琼"
+      bilibiliUid: "1340190821"
+      communitySource: "miyoushe"
+      rssRoutes:
+        - "/bilibili/user/dynamic/1340190821"
+        - "/mihoyo/bbs/official/6"
+
+# 12. Generic RSS / Atom & Newsletter 2-Stage Funnel
+feeds:
+  enabled: true
+  pollIntervalMinutes: 60
+  digestCron: "30 8 * * *"
+  sources:
+    - id: "example-tech-feed"
+      title: "Example Engineering Feed"
+      url: "https://hnrss.org/frontpage"
+      category: "tech"
+      enabled: false
+
+# 13. Recurring Subscription & Billing Tracker
+billing:
+  enabled: true
+  checkCron: "0 10 * * *"
+  defaultAlertDaysBefore: 3
+  defaultCurrency: "CNY"
+  seedSubscriptions: []
+
+# 14. External Heavy Coding Agent Orchestration (agy / codex / cc)
+workers:
+  defaultDriver: "agy"
+  defaultPolicy: "two_touch"
+  worktreeRoot: "~/.kimino/worktrees"
+  scratchRoot: "~/.kimino/scratch"
+  projectsRegistryPath: "~/.kimino/PROJECTS.yaml"
+  drivers:
+    agy:
+      enabled: true
+      command: "agy"
+      args:
+        - "acp"
+    codex:
+      enabled: true
+      command: "codex"
+      args:
+        - "app-server"
+    cc:
+      enabled: true
+      command: "claude"
+      useSdk: true
+  projects:
+    - id: "example-project"
+      name: "Example Workspace Project"
+      repoPath: "~/projects/example-project"
+      defaultBranch: "main"
+      preferredDriver: "agy"
+      policy: "two_touch"
+      verifyCommands:
+        - "pnpm typecheck"
+        - "pnpm test"

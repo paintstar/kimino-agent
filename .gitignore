@@ -1,0 +1,30 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Build outputs
+dist/
+build/
+*.tsbuildinfo
+
+# Local secrets & runtime state
+.env
+.env.local
+config.yaml
+*.db
+*.db-shm
+*.db-wal
+logs/
+*.log
+
+# Testing & coverage
+coverage/
+.vitest/
+tmp/
+.tmp/
+
+# OS & Editor
+.DS_Store
+.idea/
+.vscode/
+.agents/

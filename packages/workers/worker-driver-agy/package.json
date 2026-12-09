@@ -1,0 +1,39 @@
+{
+  "name": "@kimino/worker-driver-agy",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Antigravity (agy) external coding agent driver (ACP stdio / stream-json / ConversationService)",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --emitDeclarationOnly",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@kimino/core": "workspace:*",
+    "@kimino/worker-supervisor": "workspace:*",
+    "cordis": "^4.0.0-rc.15",
+    "ws": "^8.23.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.4",
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.12",
+    "@types/ws": "^8.18.2"
+  }
+}

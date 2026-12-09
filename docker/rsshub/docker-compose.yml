@@ -1,0 +1,49 @@
+name: kimino-rsshub
+
+services:
+  rsshub:
+    image: diygod/rsshub:latest
+    container_name: kimino-rsshub
+    restart: unless-stopped
+    # Bind strictly to localhost by default so the private feed instance is never exposed on LAN/WAN.
+    ports:
+      - "127.0.0.1:${RSSHUB_PORT:-1200}:1200"
+    environment:
+      NODE_ENV: production
+      PORT: "1200"
+      LISTEN_INADDR_ANY: "1"
+      CACHE_TYPE: redis
+      REDIS_URL: "redis://redis:6379/"
+      CACHE_EXPIRE: "${RSSHUB_CACHE_EXPIRE:-300}"
+      CACHE_CONTENT_EXPIRE: "${RSSHUB_CACHE_CONTENT_EXPIRE:-1800}"
+      REQUEST_RETRY: "${RSSHUB_REQUEST_RETRY:-2}"
+      REQUEST_TIMEOUT: "${RSSHUB_REQUEST_TIMEOUT:-15000}"
+      # Optional read-only cookies/keys injected from an untracked local .env file (never hardcode secrets here)
+      BILIBILI_COOKIE: "${BILIBILI_COOKIE:-}"
+      MIYOUSHE_COOKIE: "${MIYOUSHE_COOKIE:-}"
+      ACCESS_KEY: "${RSSHUB_ACCESS_KEY:-}"
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:1200/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  redis:
+    image: redis:7-alpine
+    container_name: kimino-rsshub-redis
+    restart: unless-stopped
+    command: ["redis-server", "--save", "60", "1", "--loglevel", "warning"]
+    volumes:
+      - rsshub-redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  rsshub-redis-data:
