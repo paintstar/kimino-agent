@@ -1,0 +1,674 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Kimino 本机控制台</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <!-- Sidebar Navigation & Resident Pixel Avatar Presence Card -->
+      <aside class="sidebar">
+        <div class="brand-header">
+          <div class="brand-logo" aria-hidden="true">
+            <svg viewBox="0 0 32 32" width="28" height="28" fill="none">
+              <rect x="2" y="2" width="28" height="28" rx="8" fill="currentColor" fill-opacity="0.16" />
+              <path
+                d="M16 6L18.6 13.4L26 16L18.6 18.6L16 26L13.4 18.6L6 16L13.4 13.4L16 6Z"
+                fill="currentColor"
+              />
+            </svg>
+          </div>
+          <div class="brand-titles">
+            <h1 id="brand-display-name" class="brand-name">Kimino</h1>
+            <span class="brand-subtitle">本机安全控制台 · Local Loopback</span>
+          </div>
+        </div>
+
+        <!-- Resident Dynamic Pixel Avatar Presence Card -->
+        <section class="pixel-card" id="pixel-avatar-card" aria-label="像素化身运行态">
+          <div class="pixel-stage-wrap">
+            <canvas
+              id="pixel-avatar-canvas"
+              class="pixel-canvas"
+              width="72"
+              height="72"
+              hidden
+            ></canvas>
+            <div
+              id="pixel-avatar-fallback"
+              class="pixel-fallback"
+              data-pixel-state="idle_gaze"
+            >
+              <span id="pixel-badge-symbol" class="pixel-symbol">✦</span>
+            </div>
+            <div class="pixel-meta-col">
+              <div class="pixel-name-row">
+                <span id="pixel-card-name" class="pixel-name">Kimino</span>
+                <span id="sse-live-dot" class="sse-pill" data-connected="false">连接中</span>
+              </div>
+              <div id="pixel-state-label" class="pixel-state-pill">✦ 安静待命</div>
+              <div id="quiet-hours-indicator" class="pixel-subtext">免打扰时段：检测中</div>
+            </div>
+          </div>
+
+          <div class="chattiness-bar" role="group" aria-label="主动打扰活泼度档位">
+            <span class="chattiness-caption">活泼度</span>
+            <div class="chattiness-pills" id="sidebar-chattiness-pills">
+              <button type="button" class="chatty-btn" data-tier="0" title="0 绝对勿扰">0 勿扰</button>
+              <button type="button" class="chatty-btn" data-tier="1" title="1 仅 P0 硬核管家">1 硬核</button>
+              <button type="button" class="chatty-btn" data-tier="2" title="2 均衡搭档">2 均衡</button>
+              <button type="button" class="chatty-btn" data-tier="3" title="3 元气常伴">3 元气</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- Primary Navigation (6 Views) -->
+        <nav class="nav-list" aria-label="主功能导航">
+          <button type="button" class="nav-item active" data-tab="overview">
+            <span class="nav-icon">📊</span>
+            <span class="nav-label">总览与状态</span>
+          </button>
+          <button type="button" class="nav-item" data-tab="models">
+            <span class="nav-icon">🔑</span>
+            <span class="nav-label">API Key 与模型</span>
+            <span id="nav-badge-keys" class="nav-badge warn" hidden>待配置</span>
+          </button>
+          <button type="button" class="nav-item" data-tab="chat">
+            <span class="nav-icon">💬</span>
+            <span class="nav-label">在线对话 WebChat</span>
+          </button>
+          <button type="button" class="nav-item" data-tab="channels">
+            <span class="nav-icon">📱</span>
+            <span class="nav-label">IM 渠道与微信扫码</span>
+          </button>
+          <button type="button" class="nav-item" data-tab="workers">
+            <span class="nav-icon">🛡️</span>
+            <span class="nav-label">外部 Agent 与安全审批</span>
+            <span id="nav-badge-approvals" class="nav-badge danger" hidden>0</span>
+          </button>
+          <button type="button" class="nav-item" data-tab="pim">
+            <span class="nav-icon">📅</span>
+            <span class="nav-label">待办 / 资料库 / 订阅 / Soul</span>
+          </button>
+        </nav>
+
+        <div class="sidebar-footer">
+          <button type="button" id="btn-toggle-theme" class="ghost-btn" title="切换深色/浅色主题">
+            ☀️ 浅色模式
+          </button>
+          <button type="button" id="btn-global-refresh" class="ghost-btn" title="立即同步全局状态">
+            ↻ 刷新
+          </button>
+        </div>
+      </aside>
+
+      <!-- Main Workspace -->
+      <main class="workspace">
+        <!-- High-Priority First-Screen API Key Setup Callout Banner -->
+        <div id="onboarding-key-banner" class="key-onboarding-banner" hidden>
+          <div class="banner-text">
+            <strong>🔑 核心对话模型 API Key 尚未配置</strong>
+            <span id="onboarding-key-detail">
+              当前主对话槽位依赖环境变量，填入密钥后即可立即解锁在线对话、情报初筛与睡梦记忆整合。
+            </span>
+          </div>
+          <button type="button" id="btn-jump-to-keys" class="primary-btn">
+            立即配置 API Key 与模型 →
+          </button>
+        </div>
+
+        <!-- TAB 1: 总览与状态 -->
+        <section class="tab-panel active" id="panel-overview" data-panel="overview">
+          <header class="panel-header">
+            <div>
+              <h2 id="overview-heading">总览与运行健康看板</h2>
+              <p class="panel-desc">实时监控 Cordis 微内核插件健康度、IM 通道连接、待决安全审批与个人事务指标。</p>
+            </div>
+          </header>
+
+          <div class="stats-grid" id="overview-stats-grid"></div>
+
+          <div class="two-col-grid">
+            <div class="card">
+              <div class="card-header">
+                <h3>🧩 插件与服务健康表 (Cordis Fault Isolation)</h3>
+              </div>
+              <div id="overview-health-table" class="table-wrap"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h3>📱 四大 IM 渠道就绪状态</h3>
+                <button type="button" class="small-btn" data-goto-tab="channels">管理渠道 →</button>
+              </div>
+              <div id="overview-channels-list" class="stack-list"></div>
+            </div>
+          </div>
+
+          <div class="two-col-grid">
+            <div class="card">
+              <div class="card-header">
+                <h3>🛡️ 待决安全审批 & 活跃外部 Agent</h3>
+                <button type="button" class="small-btn" data-goto-tab="workers">进入监工台 →</button>
+              </div>
+              <div id="overview-pending-box" class="stack-list"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h3>⚡ 实时事件总线 (SSE Live Stream)</h3>
+                <button type="button" id="btn-clear-events" class="small-btn">清空记录</button>
+              </div>
+              <div id="overview-sse-feed" class="event-log-box"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 2: API Key 与模型中心 -->
+        <section class="tab-panel" id="panel-models" data-panel="models" hidden>
+          <header class="panel-header">
+            <div>
+              <h2>🔑 API Key 保险箱与三槽位模型路由中心</h2>
+              <p class="panel-desc">
+                所有密钥以 <code>0600</code> 权限原子写入本机 <code>.env</code> 并自动热重载；服务端永不回传已存密钥明文。
+              </p>
+            </div>
+            <div class="header-actions">
+              <button type="button" id="btn-save-secrets" class="primary-btn">
+                💾 保存密钥并立即生效 (.env)
+              </button>
+            </div>
+          </header>
+
+          <div id="secrets-groups-container" class="stack-lg"></div>
+
+          <!-- Custom Env Variable Adder -->
+          <div class="card">
+            <div class="card-header">
+              <h3>➕ 新增自定义 .env 环境变量</h3>
+            </div>
+            <div class="form-row">
+              <label class="field">
+                <span>变量名 (大写字母与下划线)</span>
+                <input
+                  type="text"
+                  id="custom-env-key"
+                  placeholder="例如：OPENROUTER_API_KEY 或 CUSTOM_BASE_URL"
+                  autocomplete="off"
+                />
+              </label>
+              <label class="field flex-2">
+                <span>变量值</span>
+                <div class="secret-input-group">
+                  <input
+                    type="password"
+                    id="custom-env-val"
+                    placeholder="输入新密钥或网关地址..."
+                    autocomplete="new-password"
+                  />
+                  <button
+                    type="button"
+                    id="btn-toggle-custom-eye"
+                    class="small-btn"
+                    title="显示/隐藏当前输入字符"
+                  >
+                    👁 显示
+                  </button>
+                </div>
+              </label>
+              <div class="field-action">
+                <button type="button" id="btn-add-custom-secret" class="secondary-btn">
+                  写入 .env
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Three-Slot LLM Router Editor -->
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3>🧠 三槽位模型路由配置 (chat / fast / dream)</h3>
+                <p class="card-sub">
+                  可视化更新 <code>config.yaml</code> 模型参数，支持一键发起真实槽位连通性与延迟测试。
+                </p>
+              </div>
+              <button type="button" id="btn-save-llm-config" class="primary-btn">
+                💾 保存模型与推理配置 (config.yaml)
+              </button>
+            </div>
+
+            <div class="slots-grid" id="llm-slots-container"></div>
+
+            <div class="divider"></div>
+            <h4 class="section-mini-title">🎙️ 向量检索 (Embedding) · 语音转写 (Speech) · 免打扰时段</h4>
+            <div class="form-grid-4" id="aux-ai-config-box"></div>
+          </div>
+        </section>
+
+        <!-- TAB 3: 在线对话 WebChat -->
+        <section class="tab-panel" id="panel-chat" data-panel="chat" hidden>
+          <header class="panel-header">
+            <div>
+              <h2 id="chat-heading">💬 在线对话 WebChat</h2>
+              <p class="panel-desc">
+                直连本机 <code>ButlerLoopService</code> (<code>channel: 'webui'</code>)，支持情绪贴纸气泡、工具执行折叠溯源与数字回复审批。
+              </p>
+            </div>
+            <div class="header-actions">
+              <button type="button" id="btn-clear-chat" class="ghost-btn">🗑 清空当前会话</button>
+            </div>
+          </header>
+
+          <div class="chat-container card">
+            <div id="chat-messages-box" class="chat-messages" aria-live="polite"></div>
+            <form id="chat-composer-form" class="chat-composer">
+              <textarea
+                id="chat-input"
+                rows="2"
+                placeholder="输入消息（Enter 发送，Shift + Enter 换行）..."
+              ></textarea>
+              <button type="submit" id="btn-send-chat" class="primary-btn">发送 ✦</button>
+            </form>
+          </div>
+        </section>
+
+        <!-- TAB 4: IM 渠道与微信扫码 -->
+        <section class="tab-panel" id="panel-channels" data-panel="channels" hidden>
+          <header class="panel-header">
+            <div>
+              <h2>📱 IM 渠道管理与微信官方网页扫码</h2>
+              <p class="panel-desc">
+                管理飞书、Telegram、微信官方助手与 QQ 官方机器人的启停、白名单以及纯本地 SVG 微信扫码登录。
+              </p>
+            </div>
+            <div class="header-actions">
+              <button type="button" id="btn-open-weixin-qr" class="primary-btn">
+                📱 启动微信网页扫码登录
+              </button>
+            </div>
+          </header>
+
+          <div class="card">
+            <div class="card-header">
+              <h3>🔐 6 位安全配对码核销 (IM Pairing Gate)</h3>
+              <span class="card-sub">当未授权账号向机器人发消息时，在此输入机器人返回的 6 位一次性配对码即可授权并写入 config.yaml</span>
+            </div>
+            <form id="pairing-approve-form" class="form-row">
+              <label class="field">
+                <span>选择 IM 通道</span>
+                <select id="pairing-channel-select">
+                  <option value="feishu">飞书 (feishu)</option>
+                  <option value="telegram">Telegram (telegram)</option>
+                  <option value="weixin-official">微信官方助手 (weixin-official)</option>
+                  <option value="qq-official">QQ 官方机器人 (qq-official)</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>6 位数字配对码</span>
+                <input
+                  type="text"
+                  id="pairing-code-input"
+                  maxlength="6"
+                  pattern="\d{6}"
+                  placeholder="例如：482910"
+                  autocomplete="off"
+                />
+              </label>
+              <div class="field-action">
+                <button type="submit" class="primary-btn">✓ 核销并加入白名单</button>
+              </div>
+            </form>
+          </div>
+
+          <div id="channels-cards-grid" class="two-col-grid"></div>
+        </section>
+
+        <!-- TAB 5: 外部 Agent 与安全审批 -->
+        <section class="tab-panel" id="panel-workers" data-panel="workers" hidden>
+          <header class="panel-header">
+            <div>
+              <h2>🛡️ 物理安全审批门禁与外部编码 Agent 监工台</h2>
+              <p class="panel-desc">
+                集中审批邮件发送/删除、SOUL.md 修改提案与 Git Worktree 合入，并调度 <code>agy / codex / cc</code> 编码任务。
+              </p>
+            </div>
+          </header>
+
+          <div class="card">
+            <div class="card-header">
+              <h3>🚨 待决安全审批票据 (ApprovalService)</h3>
+              <button type="button" id="btn-refresh-approvals" class="small-btn">↻ 刷新票据</button>
+            </div>
+            <div id="approvals-list-box" class="stack-list"></div>
+          </div>
+
+          <div class="two-col-grid">
+            <div class="card">
+              <div class="card-header">
+                <h3>🚀 派发外部编码任务 (git worktree 隔离)</h3>
+              </div>
+              <form id="worker-delegate-form" class="stack-form">
+                <div class="form-row">
+                  <label class="field">
+                    <span>目标工程项目</span>
+                    <select id="worker-project-select">
+                      <option value="__scratch__">临时无仓库任务 (Ad-hoc Scratch)</option>
+                    </select>
+                  </label>
+                  <label class="field">
+                    <span>驱动引擎</span>
+                    <select id="worker-driver-select">
+                      <option value="agy">agy (ACP)</option>
+                      <option value="codex">codex (app-server)</option>
+                      <option value="cc">cc (Claude Code)</option>
+                    </select>
+                  </label>
+                  <label class="field">
+                    <span>监工策略</span>
+                    <select id="worker-policy-select">
+                      <option value="two_touch">two_touch (方案+合入双确认)</option>
+                      <option value="strict_relay">strict_relay (全程中继)</option>
+                      <option value="direct_edit">direct_edit (自动推进)</option>
+                    </select>
+                  </label>
+                </div>
+                <label class="field">
+                  <span>任务标题</span>
+                  <input
+                    type="text"
+                    id="worker-title-input"
+                    placeholder="例如：为订阅模块补充边界单元测试"
+                    required
+                  />
+                </label>
+                <label class="field">
+                  <span>工程指令与验收条件</span>
+                  <textarea
+                    id="worker-instruction-input"
+                    rows="3"
+                    placeholder="详细描述需要完成的代码修改、约束规范与测试命令..."
+                    required
+                  ></textarea>
+                </label>
+                <div>
+                  <button type="submit" class="primary-btn">🚀 创建隔离工作树并派发</button>
+                </div>
+              </form>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h3>📡 Worker 实时进度流</h3>
+              </div>
+              <div id="worker-progress-stream" class="event-log-box"></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h3>📋 外部编码任务队列与 Diff 审查</h3>
+              <button type="button" id="btn-refresh-workers" class="small-btn">↻ 刷新任务</button>
+            </div>
+            <div id="workers-tasks-box" class="stack-list"></div>
+          </div>
+        </section>
+
+        <!-- TAB 6: 待办 / 资料库 / 订阅 / Soul 档案 -->
+        <section class="tab-panel" id="panel-pim" data-panel="pim" hidden>
+          <header class="panel-header">
+            <div>
+              <h2>📅 个人事务 · 本地知识库 · ACG/账单订阅 · 灵魂档案</h2>
+              <p class="panel-desc">双模数据主权：结构化状态由本地 SQLite WAL 承载，记忆与人格档案由本地 Markdown 承载。</p>
+            </div>
+          </header>
+
+          <div class="subtab-bar" role="tablist">
+            <button type="button" class="subtab-btn active" data-subtab="todos">✅ 待办事项</button>
+            <button type="button" class="subtab-btn" data-subtab="knowledge">📚 本地知识库</button>
+            <button type="button" class="subtab-btn" data-subtab="subscriptions">📡 ACG 雷达与账单燃烧率</button>
+            <button type="button" class="subtab-btn" data-subtab="soul">✨ Soul 灵魂档案与睡梦整合</button>
+          </div>
+
+          <!-- Sub-panel 6A: Todos -->
+          <div class="subtab-panel" id="subpanel-todos" data-subpanel="todos">
+            <div class="card">
+              <div class="card-header">
+                <h3>➕ 新建待办事项</h3>
+              </div>
+              <form id="todo-create-form" class="form-row">
+                <label class="field flex-2">
+                  <span>待办标题</span>
+                  <input type="text" id="todo-title-input" placeholder="输入需要跟进的事项..." required />
+                </label>
+                <label class="field">
+                  <span>优先级</span>
+                  <select id="todo-priority-select">
+                    <option value="P0">P0 紧急</option>
+                    <option value="P1">P1 重要</option>
+                    <option value="P2" selected>P2 常规</option>
+                    <option value="P3">P3 随缘</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>截止时间 (可选 ISO / 日期)</span>
+                  <input type="datetime-local" id="todo-due-input" />
+                </label>
+                <div class="field-action">
+                  <button type="submit" class="primary-btn">添加待办</button>
+                </div>
+              </form>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h3>📋 待办清单</h3>
+                <button type="button" id="btn-refresh-todos" class="small-btn">↻ 刷新</button>
+              </div>
+              <div id="todos-list-box" class="stack-list"></div>
+            </div>
+          </div>
+
+          <!-- Sub-panel 6B: Knowledge Vault -->
+          <div class="subtab-panel" id="subpanel-knowledge" data-subpanel="knowledge" hidden>
+            <div class="card">
+              <div class="card-header">
+                <h3>🔍 混合 RRF 知识库检索 (BM25 + Vector)</h3>
+              </div>
+              <form id="knowledge-search-form" class="form-row">
+                <label class="field flex-2">
+                  <span>检索关键词或自然语言问题</span>
+                  <input type="text" id="knowledge-query-input" placeholder="搜索笔记、剪藏文章或历史摘要..." />
+                </label>
+                <div class="field-action">
+                  <button type="submit" class="primary-btn">检索</button>
+                </div>
+              </form>
+              <div id="knowledge-hits-box" class="stack-list mt-sm"></div>
+            </div>
+
+            <div class="two-col-grid">
+              <div class="card">
+                <div class="card-header">
+                  <h3>🌐 网页 URL 一键剪藏</h3>
+                </div>
+                <form id="knowledge-clip-form" class="stack-form">
+                  <label class="field">
+                    <span>目标网页链接 (http/https)</span>
+                    <input type="url" id="clip-url-input" placeholder="https://example.com/article" required />
+                  </label>
+                  <label class="field">
+                    <span>自定义标题 (可选)</span>
+                    <input type="text" id="clip-title-input" placeholder="留空则自动提取网页标题" />
+                  </label>
+                  <label class="field">
+                    <span>标签 (逗号分隔)</span>
+                    <input type="text" id="clip-tags-input" placeholder="tech, architecture" />
+                  </label>
+                  <button type="submit" class="secondary-btn">📥 抓取并剪藏为 Markdown</button>
+                </form>
+              </div>
+
+              <div class="card">
+                <div class="card-header">
+                  <h3>📝 快速写入知识库笔记</h3>
+                </div>
+                <form id="knowledge-note-form" class="stack-form">
+                  <label class="field">
+                    <span>笔记标题</span>
+                    <input type="text" id="note-title-input" placeholder="例如：系统设计灵感记录" required />
+                  </label>
+                  <label class="field">
+                    <span>标签 (逗号分隔，可选)</span>
+                    <input type="text" id="note-tags-input" placeholder="notes, ideas" />
+                  </label>
+                  <label class="field">
+                    <span>Markdown 正文</span>
+                    <textarea id="note-body-input" rows="4" placeholder="支持标准 Markdown 语法..." required></textarea>
+                  </label>
+                  <button type="submit" class="primary-btn">💾 保存到 Vault</button>
+                </form>
+              </div>
+            </div>
+          </div>
+
+          <!-- Sub-panel 6C: Subscriptions (ACG Radar & Billing Burn Rate) -->
+          <div class="subtab-panel" id="subpanel-subscriptions" data-subpanel="subscriptions" hidden>
+            <div class="two-col-grid">
+              <div class="card">
+                <div class="card-header">
+                  <div>
+                    <h3>📡 ACG 官方情报雷达 (只读监控)</h3>
+                    <span class="card-sub">捕获前瞻直播兑换码、演唱会开票日程与官方高价值动态跳转</span>
+                  </div>
+                  <button type="button" id="btn-poll-acg" class="secondary-btn">📡 立即巡检</button>
+                </div>
+                <div id="acg-events-box" class="stack-list"></div>
+              </div>
+
+              <div class="card">
+                <div class="card-header">
+                  <div>
+                    <h3>💳 周期订阅与固定燃烧率 (Burn Rate)</h3>
+                    <span class="card-sub">多币种自动折算月均与年化支出预警</span>
+                  </div>
+                </div>
+                <div id="billing-burn-summary" class="burn-banner"></div>
+                <form id="billing-create-form" class="form-row mt-sm">
+                  <label class="field">
+                    <span>服务名称</span>
+                    <input type="text" id="bill-name-input" placeholder="例如：iCloud+ 2TB" required />
+                  </label>
+                  <label class="field">
+                    <span>金额</span>
+                    <input type="number" step="0.01" min="0" id="bill-amount-input" placeholder="68" required />
+                  </label>
+                  <label class="field">
+                    <span>币种</span>
+                    <input type="text" id="bill-currency-input" value="CNY" maxlength="6" />
+                  </label>
+                  <label class="field">
+                    <span>周期</span>
+                    <select id="bill-cycle-select">
+                      <option value="monthly">月付</option>
+                      <option value="quarterly">季付</option>
+                      <option value="yearly">年付</option>
+                    </select>
+                  </label>
+                  <label class="field">
+                    <span>下次扣款日</span>
+                    <input type="date" id="bill-next-input" required />
+                  </label>
+                  <div class="field-action">
+                    <button type="submit" class="primary-btn">+ 记录</button>
+                  </div>
+                </form>
+                <div id="billing-list-box" class="stack-list mt-sm"></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Sub-panel 6D: Soul Vault -->
+          <div class="subtab-panel" id="subpanel-soul" data-subpanel="soul" hidden>
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3>🔒 SOUL.md 核心人格设定 <span class="lock-badge">物理只读写锁保护</span></h3>
+                  <span class="card-sub">任何自动化任务或工具均无法直接覆写 SOUL.md；提交提案将生成一次性审批票据与 Unified Diff。</span>
+                </div>
+                <button type="button" id="btn-run-dream" class="secondary-btn">
+                  🌙 手动执行 Nightly Dream 记忆整合
+                </button>
+              </div>
+              <div id="dream-result-banner" class="info-callout" hidden></div>
+              <textarea id="soul-md-editor" class="code-textarea" rows="8"></textarea>
+              <div class="form-row mt-sm">
+                <label class="field flex-2">
+                  <span>申请微调 SOUL.md 的理由说明 (用于生成安全审批票据)</span>
+                  <input
+                    type="text"
+                    id="soul-patch-rationale"
+                    placeholder="例如：调整回复段落长度偏好与专业术语风格"
+                  />
+                </label>
+                <div class="field-action">
+                  <button type="button" id="btn-propose-soul-patch" class="primary-btn">
+                    🛡️ 发起 SOUL.md 修改审批提案
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div class="two-col-grid">
+              <div class="card">
+                <div class="card-header">
+                  <h3>👤 USER.md 用户画像与偏好档案</h3>
+                </div>
+                <textarea id="user-md-editor" class="code-textarea" rows="9"></textarea>
+              </div>
+
+              <div class="card">
+                <div class="card-header">
+                  <h3>🤝 RELATIONSHIP.md 相处默契与睡梦记忆</h3>
+                </div>
+                <textarea id="relationship-md-editor" class="code-textarea" rows="9"></textarea>
+              </div>
+            </div>
+
+            <div class="right-actions">
+              <button type="button" id="btn-save-soul-profile" class="primary-btn">
+                💾 保存 USER.md 与 RELATIONSHIP.md
+              </button>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <!-- WeChat Official Local SVG QR Login Modal -->
+    <div id="weixin-qr-modal" class="modal-backdrop" hidden>
+      <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="weixin-qr-title">
+        <div class="modal-header">
+          <h3 id="weixin-qr-title">📱 微信官方助手网页扫码绑定</h3>
+          <button type="button" id="btn-close-weixin-modal" class="ghost-btn">✕</button>
+        </div>
+        <p class="modal-desc">
+          二维码由本机纯 TypeScript ISO/IEC 18004 引擎离线生成，零第三方外网调用。请使用手机微信扫描下方二维码：
+        </p>
+        <div id="weixin-qr-svg-box" class="qr-svg-stage"></div>
+        <div id="weixin-qr-status-pill" class="qr-status-banner">准备获取二维码...</div>
+        <div class="modal-footer">
+          <button type="button" id="btn-refresh-weixin-qr" class="secondary-btn">↻ 重新生成二维码</button>
+          <button type="button" id="btn-done-weixin-modal" class="primary-btn">完成</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Toast Notifications -->
+    <div id="toast-container" class="toast-stack" aria-live="polite"></div>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>
