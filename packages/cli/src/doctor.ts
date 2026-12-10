@@ -301,8 +301,8 @@ function checkSoulDualFormAssets(config: KiminoConfig): DoctorCheckItem[] {
       required: false,
       status: pixelDirExists ? 'pass' : 'warn',
       detail: pixelDirExists
-        ? `${pixelDir} (directory present; CLI pixel badges active)`
-        : `Configured at ${pixelDir} (CLI/IM pixel state badges active; sprite pack optional for Phase 2 Web UI)`,
+        ? `${pixelDir} (directory present; CLI & WebUI pixel avatar active)`
+        : `Configured at ${pixelDir} (CLI/IM/WebUI pixel state badges active; custom sprite pack optional)`,
       metadata: {
         pixelAvatarDir: pixelDir,
         exists: pixelDirExists,

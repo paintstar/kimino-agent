@@ -3,8 +3,8 @@
 This document tracks the full capability landscape of `kimino-agent`, separating **Phase 1 MVP commitments** from **pluggable `Cordis` extension modules** planned for subsequent phases.
 
 Legend:
-- 🟢 **MVP (Phase 1)** — Core baseline built in the initial release
-- 🔵 **Phase 2 (Expansion)** — Near-term plug-in additions (Web UI, Dual-Track Real-Account IMs, Native Calendar APIs)
+- 🟢 **MVP / Delivered** — Core baseline & delivered plug-in modules
+- 🔵 **Phase 2 (Expansion)** — Near-term plug-in additions (Dual-Track Real-Account IMs, Native Calendar APIs)
 - 🟣 **Phase 3 (Ecosystem & Multi-Node)** — Third-party productivity sync bridges, distributed worker nodes, advanced multimodal capabilities
 
 ---
@@ -14,10 +14,10 @@ Legend:
 | Capability | Phase | Plugin / Package | Notes |
 | :--- | :---: | :--- | :--- |
 | `Cordis` microkernel host & hot-reloadable plugin lifecycle | 🟢 MVP | `@kimino/core` | Deterministic disposal of timers, watchers, and sockets |
-| `kimino` Headless CLI (`start`, `status`, `login`, `tasks`, `logs`, `doctor`) | 🟢 MVP | `@kimino/cli` | Terminal QR rendering for WeChat login, live worker stream inspection |
+| `kimino` CLI (`web --open`, `start`, `status`, `login`, `tasks`, `logs`, `doctor`) | 🟢 MVP | `@kimino/cli` | Zero-threshold Web Console launcher, terminal QR login, live worker stream inspection |
 | macOS `launchd` background service & crash-recovery watchdog | 🟢 MVP | `@kimino/cli` | Always-on daemon hosting on M4 Mac mini |
-| Signed `ApprovalService` (physical code-level gate for sensitive actions) | 🟢 MVP | `@kimino/core` | Adapts automatically to button cards (Feishu/TG) vs numeric replies (WeChat/QQ) |
-| Local Web Console (`plugin-webui`: channel green-lights, browser QR login, live worker log viewer, subscription dashboard) | 🔵 Phase 2 | `@kimino/plugin-webui` | Connects to `@kimino/core` status & event endpoints |
+| Signed `ApprovalService` (physical code-level gate for sensitive actions) | 🟢 MVP | `@kimino/core` | Adapts automatically to button cards (Feishu/TG/WebUI) vs numeric replies (WeChat/QQ) |
+| Local Web Console (`plugin-webui`: zero-restart API key/config vault, 3-slot model tester, WebChat, browser SVG QR login, approval center, live worker & subscription dashboards) | 🟢 Delivered | `@kimino/plugin-webui` | 4-layer localhost security (`Host`/CSRF/`0600` `.env`/path guard) + SSE real-time stream (`kimino web --open`) |
 | Distributed Multi-Node `WorkerBridge` (WebSocket / Tailscale transport) | 🟣 Phase 3 | `@kimino/worker-bridge-ws` | Coordinate M4 Mac mini + portable MacBook + optional Cloud VPS Gateway |
 
 ---
@@ -48,7 +48,7 @@ Legend:
 | Evolving `USER.md`, `RELATIONSHIP.md` & runtime `state.json` | 🟢 MVP | `@kimino/soul` | Tracks user preferences, inside jokes, gaming plans, current work rhythm |
 | `Nightly Dream` memory consolidation cron | 🟢 MVP | `@kimino/soul` | Nightly synthesis of daily cross-IM chats, completed todos, and mail highlights into long-term memory |
 | `AttentionGateService` (Quiet Hours, Unanswered Backoff, Chattiness `0..3` dial, `DigestQueue`) | 🟢 MVP | `@kimino/soul` | Balances lively interest-sharing (e.g., Wuthering Waves / ZZZ / HSR PV commentary) with strict anti-spam etiquette |
-| **Interactive Pixel Avatar Widget in Web UI** (`pet.json` + 16-dir `spritesheet.webp` from `pixelAvatarDir`) | 🔵 Phase 2 | `@kimino/plugin-webui` | Live animated pixel avatar reflecting real-time daemon & worker execution state |
+| **Interactive Pixel Avatar Widget in Web UI** (`pet.json` + 16-dir `spritesheet.webp` from `pixelAvatarDir`) | 🟢 Delivered | `@kimino/plugin-webui` | Live animated pixel avatar & state badge reflecting real-time daemon & worker execution state |
 | **Persona Daily Selfie & Illustration Generator Bridge** | 🔵 Phase 2 | `@kimino/plugin-avatar-selfie` | Dual-mode (`natural cel-shaded` & `light 2D anime`) on-demand persona-consistent selfie generation in IM |
 | Temporal Knowledge Graph memory layer (Graphiti-style entity/relation timeline) | 🟣 Phase 3 | `@kimino/memory-graph` | Optional overlay on `MemoryService` for complex multi-year relationship & event reasoning |
 

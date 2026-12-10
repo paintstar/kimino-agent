@@ -27,12 +27,13 @@
 
 ```mermaid
 flowchart TD
-    subgraph Channels["Omni-Channel Plugins (Agent-Native ChannelService)"]
+    subgraph Channels["Omni-Channel & Console Plugins (Agent-Native ChannelService & WebUI)"]
+        WEBUI["plugin-webui (Local HTTP/SSE Console + WebChat + SVG QR + Zero-Restart Secrets)"]
         FS["plugin-channel-feishu (Lark WS + Streaming/Approval Cards)"]
         TG["plugin-channel-telegram (grammY + Inline Keyboards)"]
         WX["plugin-channel-weixin-official (QR Pairing Long-Poll)"]
         QQ["plugin-channel-qq-official (Official QQ Bot WS)"]
-        CLI_IN["packages/cli (kimino CLI & Terminal QR/Logs)"]
+        CLI_IN["packages/cli (kimino web / start / chat / doctor / tasks)"]
     end
 
     subgraph Kernel["Cordis Microkernel Host (Node 24 + pnpm)"]
@@ -125,7 +126,8 @@ kimino-agent/
     ├── ai/                         # @mariozechner/pi-ai multi-slot router (chat/fast/dream), local M4 EmbeddingService & SpeechService
     ├── storage-local/              # Default KnowledgeService, MemoryService, TodoService (Markdown Vault + better-sqlite3 + FTS5 + sqlite-vec)
     ├── soul/                       # SoulService, ContextAssembler, ProactiveEngine, Nightly Dream consolidator
-    ├── cli/                        # `kimino` CLI (daemon start/stop, launchd installer, terminal QR login, status, live logs, task inspector)
+    ├── plugin-webui/               # Local HTTP + SSE Web Console (127.0.0.1:3210), 4-layer localhost security, zero-restart .env vault, SVG QR & WebChat
+    ├── cli/                        # `kimino` CLI (`kimino web --open`, daemon start/stop, launchd installer, terminal QR login, status, logs, doctor, tasks)
     ├── channels/
     │   ├── channel-feishu/         # @larksuiteoapi/node-sdk WebSocket mode + interactive approval cards
     │   ├── channel-telegram/       # grammY + inline keyboard callbacks + streaming message edits
@@ -168,6 +170,7 @@ All business domains register standard `Cordis` services on `Context` so impleme
 | `kimino.mail` | Multi-account inbox sync, action/invoice/newsletter classification, safe draft creation | `@kimino/pim-mail-imap` |
 | `kimino.calendar` | Multi-calendar event sync, free/busy conflict check, event creation | `@kimino/pim-cal-caldav` |
 | `kimino.workers` | Serializable `WorkerBridgeService`: project resolution, `git worktree` isolation, Two-Touch orchestration | `@kimino/worker-supervisor` |
+| `kimino.webui` | Local-only HTTP + SSE console (`127.0.0.1:3210`), 4-layer localhost security gate, zero-restart `.env` & `config.yaml` hot-reload, WebChat & local SVG QR login | `@kimino/plugin-webui` |
 
 ---
 
@@ -219,7 +222,7 @@ All business domains register standard `Cordis` services on `Context` so impleme
 
 `kimino-agent` provides a **Customizable Soul & Dual-Form Avatar Presence** engine (`templates/vault/soul/SOUL.md`, default codename `Kimino`), allowing users to craft any custom persona and bind dual visual manifestations via configurable local asset directories in `config.yaml` (`soul.assets.portraitDir` & `soul.assets.pixelAvatarDir`):
 - **Portrait Sticker Form (IM Reaction & Selfie Presence)**: Maps emotion tags (`ack_peace`, `question_chin`, `protest_pout`, `happy_clap`, `gentle_goodnight`, `animated_cheer`) to user-configured local portrait/sticker assets (`portraitDir`) when replying on Feishu, Telegram, WeChat, or QQ.
-- **Pixel Avatar Form (5-State Runtime Presence Machine)**: Exposes live runtime states (`idle_gaze`, `thinking_question`, `singing_sunglasses`, `jumping_celebrate`, `protest_alert`) driven by daemon activity—rendered as status badges in CLI/IM cards in MVP and driving the 16-direction `spritesheet.webp` widget (`pixelAvatarDir`) in Phase 2 Web UI.
+- **Pixel Avatar Form (5-State Runtime Presence Machine)**: Exposes live runtime states (`idle_gaze`, `thinking_question`, `singing_sunglasses`, `jumping_celebrate`, `protest_alert`) driven by daemon activity—rendered as status badges in CLI/IM cards and driving the live `pet.json` + 16-direction `spritesheet.webp` widget (`pixelAvatarDir`) in the local Web Console (`@kimino/plugin-webui`).
 
 To prevent proactive outreach from feeling robotic or intrusive, all non-reply messages must pass through **`AttentionGateService`**:
 

@@ -44,6 +44,12 @@ import {
   type ImapMailPluginOptions,
 } from '@kimino/pim-mail-imap';
 import {
+  KIMINO_WEBUI_SERVICE,
+  WebUiPlugin,
+  type WebUiPluginOptions,
+  type WebUiService,
+} from '@kimino/plugin-webui';
+import {
   KIMINO_BUTLER_SERVICE,
   KIMINO_PROACTIVE_SERVICE,
   SoulPlugin,
@@ -82,6 +88,11 @@ import {
   WorkerSupervisorPlugin,
   type WorkerSupervisorPluginOptions,
 } from '@kimino/worker-supervisor';
+import {
+  defaultBinaryProbeRunner,
+  runKiminoDoctor,
+  type BinaryProbeRunner,
+} from './doctor.js';
 import { initializeKiminoEnvironment } from './init.js';
 import { DaemonIpcServer } from './ipc.js';
 import { KiminoLogger, type KiminoLoggerOptions } from './logger.js';
@@ -113,7 +124,14 @@ export interface KiminoDaemonPluginOverrides {
   telegram?: TelegramChannelPluginOptions;
   weixinOfficial?: WeixinOfficialChannelPluginOptions;
   qqOfficial?: QqOfficialChannelPluginOptions;
+  webui?: WebUiPluginOptions;
 }
+
+export type ReloadableImChannelId =
+  | 'feishu'
+  | 'telegram'
+  | 'weixin-official'
+  | 'qq-official';
 
 export interface CreateKiminoDaemonOptions {
   /** Direct `KiminoConfig` override (takes precedence over `configPath` / `configOptions`). */
@@ -143,12 +161,14 @@ export interface CreateKiminoDaemonOptions {
   loggerOptions?: Partial<Omit<KiminoLoggerOptions, 'logFilePath'>>;
   /** Install process `SIGINT` / `SIGTERM` graceful shutdown handlers while running (default: `false`, enabled by CLI `start`). */
   installSignalHandlers?: boolean;
-  /** Optional plugin-specific configuration/mock transport overrides for all 16 core plugins. */
+  /** Optional custom binary probe runner forwarded to WebUI's live `kimino doctor` diagnostics endpoint. */
+  doctorBinaryRunner?: BinaryProbeRunner;
+  /** Optional plugin-specific configuration/mock transport overrides for all 17 core plugins. */
   plugins?: KiminoDaemonPluginOverrides;
 }
 
 /**
- *Canonical mounting order for all 16 core `kimino-agent` business plugins.
+ * Canonical mounting order for all 17 core `kimino-agent` business plugins.
  */
 export const KIMINO_CORE_PLUGIN_TOPOLOGY = [
   'ai',
@@ -167,16 +187,30 @@ export const KIMINO_CORE_PLUGIN_TOPOLOGY = [
   'channel-telegram',
   'channel-weixin-official',
   'channel-qq-official',
+  'plugin-webui',
 ] as const;
 
+const RELOADABLE_IM_CHANNELS: readonly ReloadableImChannelId[] = [
+  'feishu',
+  'telegram',
+  'weixin-official',
+  'qq-official',
+];
+
+const CHANNEL_PLUGIN_IDS: Readonly<Record<ReloadableImChannelId, string>> = {
+  feishu: 'channel-feishu',
+  telegram: 'channel-telegram',
+  'weixin-official': 'channel-weixin-official',
+  'qq-official': 'channel-qq-official',
+};
+
 /**
- * `KiminoDaemon` — Full-system runtime assembler mounting all 16 `Cordis` business plugins
- * onto `KiminoHost`, managing structured log persistence, PID lifecycle, and the local
- * Unix Domain Socket (`daemon.sock`) control plane.
+ * `KiminoDaemon` — Full-system runtime assembler mounting all 17 `Cordis` business plugins
+ * onto `KiminoHost`, managing structured log persistence, PID lifecycle, local Web Console,
+ * and the local IPC (`daemon.sock` / Named Pipe) control plane.
  */
 export class KiminoDaemon {
   readonly host: KiminoHost;
-  readonly config: KiminoConfig;
   readonly controlPaths: RuntimeControlPaths;
   readonly socketPath: string;
   readonly pidPath: string;
@@ -184,15 +218,19 @@ export class KiminoDaemon {
 
   private readonly options: CreateKiminoDaemonOptions;
   private readonly resolvedConfigFilePath?: string;
+  private readonly resolvedEnvFilePath?: string;
   private ipcServer: DaemonIpcServer | null = null;
   private startedAt: Date | null = null;
   private running = false;
   private stoppingPromise: Promise<void> | null = null;
+  private stopWaiters: Array<() => void> = [];
   private signalHandlers: {
     onSigInt: () => void;
     onSigTerm: () => void;
   } | null = null;
   private eventDisposers: Array<() => void> = [];
+  private readonly channelConfigSignatures = new Map<ReloadableImChannelId, string>();
+  private channelReloadChain: Promise<string[]> = Promise.resolve([]);
 
   constructor(options: CreateKiminoDaemonOptions = {}) {
     this.options = options;
@@ -208,10 +246,12 @@ export class KiminoDaemon {
       options.configOptions?.rawYaml !== undefined;
 
     if (options.autoInit !== false && !isInMemoryConfig) {
+      const defaultCfgPath = path.resolve(expandHomePath('~/.kimino/config.yaml', homeDir));
       const targetCfgPath = explicitConfigPath
         ? path.resolve(expandHomePath(explicitConfigPath, homeDir))
-        : path.resolve(expandHomePath('~/.kimino/config.yaml', homeDir));
-      const inferredRuntimeDir = explicitConfigPath
+        : defaultCfgPath;
+      const isCustomCfgLocation = Boolean(explicitConfigPath) && targetCfgPath !== defaultCfgPath;
+      const inferredRuntimeDir = isCustomCfgLocation
         ? path.dirname(targetCfgPath)
         : path.resolve(expandHomePath('~/.kimino', homeDir));
       const targetEnvPath = explicitEnvPath
@@ -221,28 +261,45 @@ export class KiminoDaemon {
       if (!fs.existsSync(targetCfgPath) || !fs.existsSync(targetEnvPath)) {
         initializeKiminoEnvironment({
           homeDir,
-          runtimeDir: inferredRuntimeDir,
+          ...(isCustomCfgLocation ? { runtimeDir: inferredRuntimeDir } : {}),
           configPath: targetCfgPath,
           envPath: targetEnvPath,
           ...(options.soulTemplatesDir ? { soulTemplatesDir: options.soulTemplatesDir } : {}),
         });
       }
       this.resolvedConfigFilePath = targetCfgPath;
-    } else if (explicitConfigPath) {
-      this.resolvedConfigFilePath = path.resolve(expandHomePath(explicitConfigPath, homeDir));
+      this.resolvedEnvFilePath = targetEnvPath;
+    } else {
+      if (explicitConfigPath) {
+        this.resolvedConfigFilePath = path.resolve(expandHomePath(explicitConfigPath, homeDir));
+      }
+      if (explicitEnvPath) {
+        this.resolvedEnvFilePath = path.resolve(expandHomePath(explicitEnvPath, homeDir));
+      }
     }
 
-    const loadedConfig =
-      options.config ??
-      loadKiminoConfig({
-        allowMissingConfigFile: true,
-        homeDir,
-        ...(explicitConfigPath ? { configPath: explicitConfigPath } : {}),
-        ...(explicitEnvPath ? { envPath: explicitEnvPath } : {}),
-        ...options.configOptions,
-      });
+    const effectiveLoadOptions: LoadKiminoConfigOptions = {
+      allowMissingConfigFile: true,
+      homeDir,
+      ...options.configOptions,
+      ...(this.resolvedConfigFilePath
+        ? { configPath: this.resolvedConfigFilePath }
+        : explicitConfigPath
+          ? { configPath: explicitConfigPath }
+          : {}),
+      ...(this.resolvedEnvFilePath
+        ? { envPath: this.resolvedEnvFilePath }
+        : explicitEnvPath
+          ? { envPath: explicitEnvPath }
+          : {}),
+    };
 
-    this.config = loadedConfig;
+    this.host = new KiminoHost({
+      ...(options.config ? { config: options.config } : {}),
+      configOptions: effectiveLoadOptions,
+      ...options.hostOptions,
+    });
+
     this.controlPaths = resolveRuntimeControlPaths(this.config.paths.runtimeDir, homeDir);
     this.socketPath = options.socketPath
       ? path.resolve(options.socketPath)
@@ -257,9 +314,11 @@ export class KiminoDaemon {
         runtimePaths: this.config.paths,
         ...(options.soulTemplatesDir ? { soulTemplatesDir: options.soulTemplatesDir } : {}),
       });
-      const envCandidate = explicitEnvPath
-        ? path.resolve(expandHomePath(explicitEnvPath, homeDir))
-        : path.join(this.controlPaths.runtimeDir, '.env');
+      const envCandidate =
+        this.resolvedEnvFilePath ??
+        (explicitEnvPath
+          ? path.resolve(expandHomePath(explicitEnvPath, homeDir))
+          : path.join(this.controlPaths.runtimeDir, '.env'));
       if (!fs.existsSync(envCandidate)) {
         fs.mkdirSync(path.dirname(envCandidate), { recursive: true, mode: 0o700 });
         fs.writeFileSync(envCandidate, '# kimino-agent secrets (.env)\n', {
@@ -279,15 +338,43 @@ export class KiminoDaemon {
       level: this.config.logLevel,
       ...options.loggerOptions,
     });
+  }
 
-    this.host = new KiminoHost({
-      config: this.config,
-      ...options.hostOptions,
-    });
+  get config(): KiminoConfig {
+    return this.host.config;
   }
 
   get isRunning(): boolean {
     return this.running;
+  }
+
+  /**
+   * Returns the live local HTTP URL of the mounted `@kimino/plugin-webui` console
+   * (e.g. `"http://127.0.0.1:3210"`), or `null` when WebUI is disabled or stopped.
+   */
+  getWebUiUrl(): string | null {
+    const webui = (
+      this.host.ctx as unknown as { get(k: string): WebUiService | undefined }
+    ).get(KIMINO_WEBUI_SERVICE);
+    if (!webui || !webui.isRunning()) {
+      return null;
+    }
+    return webui.getBaseUrl();
+  }
+
+  /**
+   * Resolves cleanly as soon as the daemon finishes stopping (with zero polling timers).
+   */
+  waitForStop(): Promise<void> {
+    if (!this.running && !this.stoppingPromise) {
+      return Promise.resolve();
+    }
+    if (this.stoppingPromise) {
+      return this.stoppingPromise;
+    }
+    return new Promise<void>((resolve) => {
+      this.stopWaiters.push(resolve);
+    });
   }
 
   async start(): Promise<void> {
@@ -327,10 +414,12 @@ export class KiminoDaemon {
         this.installProcessSignals();
       }
 
-      this.logger.info('daemon', 'KiminoDaemon ready with all 16 core plugins mounted', {
+      const webUiUrl = this.getWebUiUrl();
+      this.logger.info('daemon', 'KiminoDaemon ready with all 17 core plugins mounted', {
         pid: process.pid,
         socketPath: this.socketPath,
         pluginsMounted: KIMINO_CORE_PLUGIN_TOPOLOGY.length,
+        ...(webUiUrl ? { webUiUrl } : {}),
       });
     } catch (error) {
       this.logger.error('daemon', 'Failed to start KiminoDaemon; rolling back resources', {
@@ -384,15 +473,164 @@ export class KiminoDaemon {
     };
   }
 
+  /**
+   * Gracefully hot-reloads IM channel plugins (`channel-feishu`, `channel-telegram`,
+   * `channel-weixin-official`, `channel-qq-official`) without restarting `KiminoDaemon`.
+   * When `targetChannels` is omitted, only channels whose connection configuration changed
+   * since last mount are unloaded and re-mounted.
+   */
+  reloadChannels(targetChannels?: readonly ReloadableImChannelId[]): Promise<string[]> {
+    const run = this.channelReloadChain.then(async () => {
+      if (!this.running || this.stoppingPromise) {
+        return [];
+      }
+
+      const cfg = this.host.config;
+      const candidates: ReloadableImChannelId[] = targetChannels
+        ? [...targetChannels]
+        : RELOADABLE_IM_CHANNELS.filter(
+            (ch) =>
+              this.computeChannelSignature(ch, cfg) !== this.channelConfigSignatures.get(ch),
+          );
+
+      if (candidates.length === 0) {
+        return [];
+      }
+
+      const reloadedPluginIds: string[] = [];
+      for (const ch of candidates) {
+        if (!this.running || this.stoppingPromise) {
+          break;
+        }
+        const pluginId = CHANNEL_PLUGIN_IDS[ch];
+        await this.host.unloadPlugin(pluginId);
+        await this.mountSingleChannelPlugin(ch);
+        reloadedPluginIds.push(pluginId);
+        this.logger.info('channels', `Hot-reloaded IM channel plugin: ${pluginId}`, {
+          channelId: ch,
+          pluginId,
+        });
+      }
+
+      this.hydratePersistedAllowlist();
+      return reloadedPluginIds;
+    });
+
+    this.channelReloadChain = run.catch(() => []);
+    return run;
+  }
+
+  private computeChannelSignature(
+    channelId: ReloadableImChannelId,
+    cfg: KiminoConfig,
+  ): string {
+    switch (channelId) {
+      case 'feishu':
+        return JSON.stringify({
+          enabled: cfg.channels.feishu.enabled,
+          appId: cfg.channels.feishu.appId,
+          appSecret: cfg.channels.feishu.appSecret,
+          streamingCards: cfg.channels.feishu.streamingCards,
+        });
+      case 'telegram':
+        return JSON.stringify({
+          enabled: cfg.channels.telegram.enabled,
+          botToken: cfg.channels.telegram.botToken,
+          proxyUrl: cfg.channels.telegram.proxyUrl,
+        });
+      case 'weixin-official':
+        return JSON.stringify({
+          enabled: cfg.channels.weixinOfficial.enabled,
+          sessionFile: cfg.channels.weixinOfficial.sessionFile,
+          pollTimeoutMs: cfg.channels.weixinOfficial.pollTimeoutMs,
+        });
+      case 'qq-official':
+        return JSON.stringify({
+          enabled: cfg.channels.qqOfficial.enabled,
+          appId: cfg.channels.qqOfficial.appId,
+          clientSecret: cfg.channels.qqOfficial.clientSecret,
+          sandbox: cfg.channels.qqOfficial.sandbox,
+        });
+    }
+  }
+
+  private async mountSingleChannelPlugin(channelId: ReloadableImChannelId): Promise<void> {
+    const p = this.options.plugins ?? {};
+    switch (channelId) {
+      case 'feishu':
+        await this.host.registerPlugin(
+          FeishuChannelPlugin,
+          {
+            pairingMode: 'passthrough',
+            ...p.feishu,
+          },
+          {
+            pluginId: 'channel-feishu',
+          },
+        );
+        break;
+      case 'telegram':
+        await this.host.registerPlugin(
+          TelegramChannelPlugin,
+          {
+            pairingMode: 'passthrough',
+            ...p.telegram,
+          },
+          {
+            pluginId: 'channel-telegram',
+          },
+        );
+        break;
+      case 'weixin-official':
+        await this.host.registerPlugin(
+          WeixinOfficialChannelPlugin,
+          {
+            pairingMode: 'passthrough',
+            interceptNumericApproval: false,
+            ...p.weixinOfficial,
+          },
+          {
+            pluginId: 'channel-weixin-official',
+          },
+        );
+        break;
+      case 'qq-official':
+        await this.host.registerPlugin(
+          QqOfficialChannelPlugin,
+          {
+            pairingMode: 'passthrough',
+            interceptNumericApproval: false,
+            ...p.qqOfficial,
+          },
+          {
+            pluginId: 'channel-qq-official',
+          },
+        );
+        break;
+    }
+    this.channelConfigSignatures.set(
+      channelId,
+      this.computeChannelSignature(channelId, this.host.config),
+    );
+  }
+
   private async mountAllCorePlugins(): Promise<void> {
     const p = this.options.plugins ?? {};
     const homeDir = this.options.homeDir ?? this.options.configOptions?.homeDir;
+    const sharedEnv = this.options.configOptions?.env;
 
     // 1. AI Provider Router, Embedding & Speech (`@kimino/ai`)
-    await this.host.registerPlugin(AiPlugin, p.ai ?? {}, {
-      pluginId: 'ai',
-      isolateErrors: false,
-    });
+    await this.host.registerPlugin(
+      AiPlugin,
+      {
+        ...(sharedEnv ? { env: sharedEnv } : {}),
+        ...p.ai,
+      },
+      {
+        pluginId: 'ai',
+        isolateErrors: false,
+      },
+    );
 
     // 2. Local Dual-Mode Markdown Vault + SQLite WAL/FTS5/sqlite-vec (`@kimino/storage-local`)
     await this.host.registerPlugin(
@@ -480,46 +718,44 @@ export class KiminoDaemon {
     // - `interceptNumericApproval: false` on WeChat/QQ lets `ButlerLoopService` uniformly resolve `1`/`2`/`3`
     //   approvals once, emit the Soul's persona confirmation reply, update `AttentionGate` & daily memory,
     //   and never feed `"1"` as casual chatter to the LLM.
+    for (const ch of RELOADABLE_IM_CHANNELS) {
+      await this.mountSingleChannelPlugin(ch);
+    }
+
+    // 17. Local Visual Web Console (`@kimino/plugin-webui`)
+    const baseBinaryRunner = this.options.doctorBinaryRunner ?? defaultBinaryProbeRunner;
+    const binaryProbeCache = new Map<
+      string,
+      { expiresAt: number; result: Awaited<ReturnType<BinaryProbeRunner>> }
+    >();
+    const cachedBinaryRunner: BinaryProbeRunner = async (command, args) => {
+      const key = `${command}\0${args.join('\0')}`;
+      const cached = binaryProbeCache.get(key);
+      if (cached && cached.expiresAt > Date.now()) {
+        return cached.result;
+      }
+      const result = await baseBinaryRunner(command, args);
+      binaryProbeCache.set(key, {
+        expiresAt: Date.now() + 60_000,
+        result,
+      });
+      return result;
+    };
+
     await this.host.registerPlugin(
-      FeishuChannelPlugin,
+      WebUiPlugin,
       {
-        pairingMode: 'passthrough',
-        ...p.feishu,
+        diagnosticsProvider: async () =>
+          (await runKiminoDoctor({
+            config: this.host.config,
+            binaryRunner: cachedBinaryRunner,
+          })) as unknown as Record<string, unknown>,
+        ...(sharedEnv ? { liveEnv: sharedEnv as NodeJS.ProcessEnv } : {}),
+        ...(p.weixinOfficial?.transport ? { weixinTransport: p.weixinOfficial.transport } : {}),
+        ...p.webui,
       },
       {
-        pluginId: 'channel-feishu',
-      },
-    );
-    await this.host.registerPlugin(
-      TelegramChannelPlugin,
-      {
-        pairingMode: 'passthrough',
-        ...p.telegram,
-      },
-      {
-        pluginId: 'channel-telegram',
-      },
-    );
-    await this.host.registerPlugin(
-      WeixinOfficialChannelPlugin,
-      {
-        pairingMode: 'passthrough',
-        interceptNumericApproval: false,
-        ...p.weixinOfficial,
-      },
-      {
-        pluginId: 'channel-weixin-official',
-      },
-    );
-    await this.host.registerPlugin(
-      QqOfficialChannelPlugin,
-      {
-        pairingMode: 'passthrough',
-        interceptNumericApproval: false,
-        ...p.qqOfficial,
-      },
-      {
-        pluginId: 'channel-qq-official',
+        pluginId: 'plugin-webui',
       },
     );
   }
@@ -589,6 +825,19 @@ export class KiminoDaemon {
         this.logger.info('worker', `Worker event ${ev.type} for ${ev.taskId}`, {
           driver: ev.driver,
           type: ev.type,
+        });
+      }),
+    );
+
+    this.eventDisposers.push(
+      this.host.ctx.on('kimino/config-reloaded', () => {
+        if (!this.running || this.stoppingPromise) {
+          return;
+        }
+        void this.reloadChannels().catch((err) => {
+          this.logger.warn('channels', 'Failed to hot-reload IM channels on config change', {
+            error: err instanceof Error ? err.message : String(err),
+          });
         });
       }),
     );
@@ -909,6 +1158,17 @@ export class KiminoDaemon {
         return JSON.parse(JSON.stringify(discarded)) as JsonValue;
       }
 
+      case 'reloadChannels': {
+        const rawList = Array.isArray(params.channels) ? params.channels : undefined;
+        const channels = rawList?.filter((c): c is ReloadableImChannelId =>
+          (RELOADABLE_IM_CHANNELS as readonly string[]).includes(String(c)),
+        );
+        const reloaded = await this.reloadChannels(
+          channels && channels.length > 0 ? channels : undefined,
+        );
+        return { reloaded };
+      }
+
       case 'stop': {
         this.logger.info('daemon', 'Received graceful stop command over IPC');
         setImmediate(() => {
@@ -982,6 +1242,9 @@ export class KiminoDaemon {
     this.removeProcessSignals();
     this.disposeEventLogging();
 
+    await this.channelReloadChain.catch(() => undefined);
+    this.channelConfigSignatures.clear();
+
     if (this.ipcServer) {
       const srv = this.ipcServer;
       this.ipcServer = null;
@@ -1000,6 +1263,11 @@ export class KiminoDaemon {
     this.logger.info('daemon', 'KiminoDaemon stopped cleanly');
     this.logger.close();
     this.startedAt = null;
+
+    const waiters = this.stopWaiters.splice(0, this.stopWaiters.length);
+    for (const resolve of waiters) {
+      resolve();
+    }
   }
 }
 

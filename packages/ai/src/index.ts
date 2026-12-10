@@ -85,6 +85,7 @@ export const AiPlugin = defineComponent({
 
 export default AiPlugin;
 
+export * from './env-resolver.js';
 export * from './lifecycle.js';
 export * from './llm-router.js';
 export * from './embedding-service.js';

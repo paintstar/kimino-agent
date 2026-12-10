@@ -1,7 +1,11 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   KIMINO_SERVICES,
   KiminoHost,
+  upsertEnvFileSecrets,
   type LLMStreamChunk,
   type LLMToolDefinition,
 } from '@kimino/core';
@@ -376,5 +380,136 @@ describe('LLMRouterService (kimino.llm)', () => {
     });
     expect(recovered.text).toBe('recovered response');
     expect(host.health.getHealth(KIMINO_SERVICES.LLM)?.state).toBe('healthy');
+  });
+
+  it('hot-reloads newly saved .env API keys, baseUrl, and slot models across LLMRouter, Embedding, and Speech with zero restart', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'km-ai-hot-'));
+    try {
+      const cfgPath = path.join(tmpDir, 'config.yaml');
+      const envPath = path.join(tmpDir, '.env');
+      fs.writeFileSync(
+        cfgPath,
+        [
+          'llm:',
+          '  slots:',
+          '    chat:',
+          '      provider: "openai"',
+          '      model: "gpt-initial"',
+          '      apiKeyEnv: "OPENAI_API_KEY"',
+          '      baseUrl: "${OPENAI_BASE_URL:-}"',
+          'embedding:',
+          '  mode: "cloud_only"',
+          '  dimensions: 4',
+          '  cloudFallback:',
+          '    enabled: true',
+          '    provider: "openai"',
+          '    model: "text-embedding-3-small"',
+          '    apiKeyEnv: "OPENAI_API_KEY"',
+          '    baseUrl: "${OPENAI_BASE_URL:-}"',
+          '',
+        ].join('\n'),
+        'utf8',
+      );
+      fs.writeFileSync(envPath, 'OPENAI_API_KEY=\nOPENAI_BASE_URL=\n', {
+        encoding: 'utf8',
+        mode: 0o600,
+      });
+
+      const sandboxEnv: Record<string, string | undefined> = {};
+      const capturedLlm: LLMTransportCallContext[] = [];
+      const capturedEmbeddingHttp: Array<{ url: string; auth: string | null }> = [];
+
+      const host = new KiminoHost({
+        configOptions: {
+          homeDir: tmpDir,
+          configPath: cfgPath,
+          envPath,
+          env: sandboxEnv,
+        },
+      });
+      activeHosts.push(host);
+
+      // Deliberately pass a SEPARATE `{}` env object to AiPlugin to verify LiveAiEnvResolver
+      // still picks up `.env` updates via `kimino/config-reloaded`!
+      await host.registerPlugin(AiPlugin, {
+        env: {},
+        fetchFn: async (input, init) => {
+          const url = typeof input === 'string' ? input : input.toString();
+          const headers = new Headers(init?.headers);
+          capturedEmbeddingHttp.push({ url, auth: headers.get('authorization') });
+          return new Response(
+            JSON.stringify({
+              data: [{ index: 0, embedding: [1, 0, 0, 0] }],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        },
+        llm: {
+          transport: {
+            async generate(call) {
+              capturedLlm.push(call);
+              return {
+                slot: call.slot,
+                provider: call.slotConfig.provider,
+                model: call.slotConfig.model,
+                text: 'ok',
+                toolCalls: [],
+                finishReason: 'stop',
+              };
+            },
+          },
+        },
+      });
+
+      const llm = host.ctx.get(KIMINO_SERVICES.LLM)!;
+      const embedding = host.ctx.get(KIMINO_SERVICES.EMBEDDING)!;
+      const cfgSvc = host.ctx.get(KIMINO_SERVICES.CONFIG)!;
+
+      // Before filling API key: LLM sees `apiKey === undefined`, cloud_only embedding rejects
+      await llm.generate({
+        slot: 'chat',
+        messages: [{ role: 'user', content: 'before key' }],
+      });
+      expect(capturedLlm[0]?.apiKey).toBeUndefined();
+      expect(capturedLlm[0]?.model.id).toBe('gpt-initial');
+      await expect(embedding.embed('before key')).rejects.toThrow(/credentials missing/);
+
+      // Simulate WebUI `PUT /api/secrets` + `PATCH /api/config` WITHOUT restarting AiPlugin
+      upsertEnvFileSecrets(
+        envPath,
+        {
+          OPENAI_API_KEY: 'sk-hot-ai-secret-123',
+          OPENAI_BASE_URL: 'https://hot-gateway.example.test/v1',
+        },
+        sandboxEnv,
+      );
+      cfgSvc.reload(sandboxEnv);
+      cfgSvc.updateYamlPatch({
+        llm: {
+          slots: {
+            chat: {
+              model: 'gpt-hot-reloaded',
+            },
+          },
+        },
+      });
+
+      await llm.generate({
+        slot: 'chat',
+        messages: [{ role: 'user', content: 'after key' }],
+      });
+      expect(capturedLlm[1]?.apiKey).toBe('sk-hot-ai-secret-123');
+      expect(capturedLlm[1]?.model.id).toBe('gpt-hot-reloaded');
+      expect(capturedLlm[1]?.model.baseUrl).toBe('https://hot-gateway.example.test/v1');
+
+      const vec = await embedding.embed('after key');
+      expect(vec.length).toBe(4);
+      expect(capturedEmbeddingHttp[0]).toEqual({
+        url: 'https://hot-gateway.example.test/v1/embeddings',
+        auth: 'Bearer sk-hot-ai-secret-123',
+      });
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

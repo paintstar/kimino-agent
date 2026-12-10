@@ -36,6 +36,7 @@ import {
   type ToolCall as PiToolCall,
   type Usage as PiUsage,
 } from '@mariozechner/pi-ai';
+import { LiveAiEnvResolver } from './env-resolver.js';
 import {
   ResourceTracker,
   createAbortError,
@@ -438,6 +439,7 @@ export function resolvePiModelForSlot(
 function resolveSlotApiKey(
   slotConfig: LLMSlotConfig,
   env: Record<string, string | undefined> | undefined,
+  allowPiProcessEnvFallback: boolean = env === undefined,
 ): string | undefined {
   const sourceEnv = env ?? process.env;
 
@@ -456,7 +458,7 @@ function resolveSlotApiKey(
     }
   }
 
-  if (env === undefined) {
+  if (allowPiProcessEnvFallback) {
     const piResolved = getEnvApiKey(slotConfig.provider);
     if (piResolved && piResolved.trim().length > 0) {
       return piResolved.trim();
@@ -522,12 +524,14 @@ export class LLMRouterServiceImpl extends Service implements LLMRouterService {
   static inject = [KIMINO_SERVICES.CONFIG, KIMINO_SERVICES.HEALTH];
 
   private readonly options: LLMRouterServiceOptions;
+  private readonly envResolver: LiveAiEnvResolver;
   private readonly tracker: ResourceTracker;
   private readonly ownsTracker: boolean;
 
   constructor(ctx: Context, options: LLMRouterServiceOptions = {}) {
     super(ctx, KIMINO_SERVICES.LLM);
     this.options = options;
+    this.envResolver = new LiveAiEnvResolver(ctx, options.env);
     this.tracker = options.tracker ?? new ResourceTracker();
     this.ownsTracker = options.tracker === undefined;
 
@@ -594,7 +598,11 @@ export class LLMRouterServiceImpl extends Service implements LLMRouterService {
     const piContext = convertRequestToPiContext(request.messages, request.tools, model);
     const temperature = request.temperature ?? slotConfig.temperature;
     const maxTokens = request.maxTokens ?? slotConfig.maxTokens;
-    const apiKey = resolveSlotApiKey(slotConfig, this.options.env);
+    const apiKey = resolveSlotApiKey(
+      slotConfig,
+      this.envResolver.getEnv(),
+      this.options.env === undefined,
+    );
 
     const scope = this.tracker.createAbortScope({
       ...(request.abortSignal ? { parentSignal: request.abortSignal } : {}),

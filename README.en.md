@@ -10,11 +10,14 @@ Local-first, always-on personal AI butler and digital chief-of-staff powered by 
 
 ## Key Highlights
 
+- **Zero-Threshold Local Web Console (`@kimino/plugin-webui`)**:
+  - Run `pnpm kimino web --open` to auto-initialize your environment and open `http://127.0.0.1:3210` in your default browser;
+  - Configure LLM & channel API keys visually (`0600` `.env` atomic updates with masked previews and **100% zero-restart hot reload**), verify 3-slot (`chat / fast / dream`) connectivity in one click, pair official WeChat via local SVG QR code, chat in WebChat, resolve `ApprovalTicket`s, and monitor `agy / codex / cc` workers behind a 4-layer localhost security gate (DNS rebinding `Host` validation, CSRF + `Origin` guard, zero-plaintext secret vault, static path traversal block).
 - **Customizable Dual-Form Soul Engine**:
   - Write-locked `SOUL.md` (mutations require one-time signed `ApprovalTicket` verification to prevent persona drift), paired with nightly `Nightly Dream` consolidation updating `RELATIONSHIP.md`.
   - Mount any custom local reaction sticker pack (`portraitDir`) and 5-state pixel avatar pack (`pixelAvatarDir`), governed by `AttentionGate` quiet hours, unanswered backoff, and `DigestQueue` briefing batching.
 - **Composable `Cordis` Microkernel**:
-  - All 16 core modules (AI router, dual-mode storage, Soul engine, 4 IM channels, mail/calendar syncers, 3 subscription analyzers, and external Worker supervisor + 3 drivers) use explicit DI and deterministically dispose timers, watchers, sockets, and DB handles on unload.
+  - All 17 core runtime plugins (AI router, dual-mode storage, Soul engine, local Web Console, 4 IM channels, mail/calendar syncers, 3 subscription analyzers, and external Worker supervisor + 3 drivers across 19 workspace packages) use explicit DI and deterministically dispose timers, watchers, sockets, and DB handles on unload.
 - **Dual-Mode Local-First Data Sovereignty (`Markdown + SQLite`)**:
   - Markdown files on disk are the single source of truth for notes, profile, and daily journals (Obsidian-compatible, reactively indexed via `chokidar` into `FTS5` + `sqlite-vec` RRF hybrid search);
   - SQLite (`WAL` mode) is the single source of truth for tasks, calendar events, mail metadata, subscriptions, and worker sessions, automatically rendering read-only `views/*.md` dashboards.
@@ -30,7 +33,7 @@ Local-first, always-on personal AI butler and digital chief-of-staff powered by 
 ## Documentation
 
 - [ARCHITECTURE.md](./ARCHITECTURE.md) — Six-layer `Cordis` microkernel blueprint, service contracts, dual-mode storage schema, and state machines
-- [FEATURE-MAP.md](./FEATURE-MAP.md) — Phase 1 MVP deliverables vs. Phase 2/3 pluggable extensions (dual-track real-account IMs, Web UI, third-party sync bridges)
+- [FEATURE-MAP.md](./FEATURE-MAP.md) — Delivered capabilities (including `@kimino/plugin-webui`) vs. Phase 2/3 pluggable extensions (dual-track real-account IMs, third-party sync bridges)
 - [AGENTS.md](./AGENTS.md) — Engineering conventions, `Cordis` lifecycle discipline, and physical security invariants
 
 ---
@@ -40,24 +43,31 @@ Local-first, always-on personal AI butler and digital chief-of-staff powered by 
 > **Prerequisites**: Node.js `>= 24`, `pnpm`, `git` (optional: `ffmpeg` for voice message transcription; `agy` / `codex` / `claude` CLIs for external coding task delegation; Docker for local private `RSSHub`).
 
 ```bash
-# 1. Install dependencies & build all 18 workspace packages
+# 1. Install dependencies & build all 19 workspace packages
 pnpm install
 pnpm build
 
-# 2. Initialize ~/.kimino (config.yaml + .env) and ~/kimino-vault (customizable SOUL.md seeds)
+# 2. [Recommended] Auto-initialize ~/.kimino & ~/kimino-vault and open the local Web Console (http://127.0.0.1:3210)
+#    Visually enter API keys (instant zero-restart hot reload), test model slots, scan WeChat QR, and chat online!
+pnpm kimino web --open
+```
+
+#### Headless CLI & Background Daemon Workflow (Optional)
+
+```bash
+# Manually initialize ~/.kimino (config.yaml + 0600 .env) and ~/kimino-vault (customizable SOUL.md seeds)
 pnpm kimino init
 
-# 3. Configure API keys in ~/.kimino/.env and customize ~/.kimino/config.yaml & ~/kimino-vault/soul/SOUL.md
-
-# 4. Run environment, SQLite (WAL + FTS5 + sqlite-vec), and Soul write-lock diagnostics
+# Run environment, SQLite (WAL + FTS5 + sqlite-vec), and Soul write-lock diagnostics
 pnpm kimino doctor
 
-# 5. Chat directly with your Soul in terminal REPL
+# Chat directly with your Soul in terminal REPL
 pnpm kimino chat
 
-# 6. Pair official WeChat personal assistant via terminal QR code or start the daemon
+# Pair official WeChat personal assistant via terminal QR code or manage the background daemon
 pnpm kimino login weixin
 pnpm kimino start
+pnpm kimino status
 ```
 
 ### Platform Notes

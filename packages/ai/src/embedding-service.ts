@@ -8,6 +8,7 @@ import {
   type KiminoConfig,
   type PluginHealthService,
 } from '@kimino/core';
+import { LiveAiEnvResolver } from './env-resolver.js';
 import {
   ResourceTracker,
   createAbortError,
@@ -434,12 +435,14 @@ export class EmbeddingServiceImpl extends Service implements EmbeddingService {
   static inject = [KIMINO_SERVICES.CONFIG, KIMINO_SERVICES.HEALTH];
 
   private readonly options: EmbeddingServiceOptions;
+  private readonly envResolver: LiveAiEnvResolver;
   private readonly tracker: ResourceTracker;
   private readonly ownsTracker: boolean;
 
   constructor(ctx: Context, options: EmbeddingServiceOptions = {}) {
     super(ctx, KIMINO_SERVICES.EMBEDDING);
     this.options = options;
+    this.envResolver = new LiveAiEnvResolver(ctx, options.env);
     this.tracker = options.tracker ?? new ResourceTracker();
     this.ownsTracker = options.tracker === undefined;
 
@@ -590,7 +593,7 @@ export class EmbeddingServiceImpl extends Service implements EmbeddingService {
       return async (texts, dims) => this.invokeCustomDriver(driver, texts, dims, 'localDriver');
     }
 
-    const sourceEnv = this.options.env ?? process.env;
+    const sourceEnv = this.envResolver.getEnv();
     const envLocalUrl = sourceEnv.KIMINO_LOCAL_EMBEDDING_URL?.trim();
     const explicitLocalUrl = this.options.localBaseUrl?.trim() || envLocalUrl;
 
@@ -654,7 +657,7 @@ export class EmbeddingServiceImpl extends Service implements EmbeddingService {
       return async (texts, dims) => this.invokeCustomDriver(driver, texts, dims, 'cloudDriver');
     }
 
-    const sourceEnv = this.options.env ?? process.env;
+    const sourceEnv = this.envResolver.getEnv();
     const apiKeyEnv = cfg.cloudFallback.apiKeyEnv.trim();
     const apiKey = apiKeyEnv.length > 0 ? sourceEnv[apiKeyEnv]?.trim() : undefined;
     const hasExplicitBaseUrl = cfg.cloudFallback.baseUrl.trim().length > 0;

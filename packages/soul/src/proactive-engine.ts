@@ -49,6 +49,7 @@ export class ProactiveEngine extends Service {
   private readonly maxBriefingItems: number;
   private readonly cronJobs: Cron[] = [];
   private readonly remindedTodoWatermarks = new Map<string, string>();
+  private activeScheduleSignature = '';
 
   constructor(ctx: Context, options: ProactiveEngineOptions = {}) {
     super(ctx, KIMINO_PROACTIVE_SERVICE);
@@ -57,10 +58,21 @@ export class ProactiveEngine extends Service {
     this.maxBriefingItems = options.maxBriefingItems ?? 30;
 
     ctx.effect(() => {
+      let disposeConfigReload: (() => void) | undefined;
       if (this.options.enableSchedules !== false) {
         this.startCrons();
+        disposeConfigReload = ctx.on('kimino/config-reloaded', () => {
+          if (this.cronJobs.length === 0) {
+            return;
+          }
+          const nextSig = this.computeScheduleSignature(this.getConfig());
+          if (nextSig !== this.activeScheduleSignature) {
+            this.startCrons();
+          }
+        });
       }
       return () => {
+        disposeConfigReload?.();
         this.stop();
         this.remindedTodoWatermarks.clear();
       };
@@ -82,6 +94,7 @@ export class ProactiveEngine extends Service {
     for (const job of jobs) {
       job.stop();
     }
+    this.activeScheduleSignature = '';
   }
 
   /**
@@ -246,18 +259,41 @@ export class ProactiveEngine extends Service {
     }
   }
 
+  private resolveSchedulePatterns(cfg: KiminoConfig): {
+    timezone: string;
+    todoCronPattern: string;
+    morningCronPattern: string;
+    eveningCronPattern: string;
+    dreamCronPattern: string;
+  } {
+    return {
+      timezone: cfg.timezone,
+      todoCronPattern: this.options.todoReminderCron ?? '* * * * *',
+      morningCronPattern:
+        this.options.morningBriefingCron ?? cfg.attention.morningBriefingCron ?? '35 8 * * *',
+      eveningCronPattern:
+        this.options.eveningBriefingCron ?? cfg.attention.eveningBriefingCron ?? '30 22 * * *',
+      dreamCronPattern:
+        this.options.nightlyDreamCron ?? cfg.soul.nightlyDreamCron ?? '0 3 * * *',
+    };
+  }
+
+  private computeScheduleSignature(cfg: KiminoConfig): string {
+    const p = this.resolveSchedulePatterns(cfg);
+    return `${p.timezone}|${p.todoCronPattern}|${p.morningCronPattern}|${p.eveningCronPattern}|${p.dreamCronPattern}`;
+  }
+
   private startCrons(): void {
     this.stop();
     const cfg = this.getConfig();
-    const timezone = cfg.timezone;
-
-    const todoCronPattern = this.options.todoReminderCron ?? '* * * * *';
-    const morningCronPattern =
-      this.options.morningBriefingCron ?? cfg.attention.morningBriefingCron ?? '35 8 * * *';
-    const eveningCronPattern =
-      this.options.eveningBriefingCron ?? cfg.attention.eveningBriefingCron ?? '30 22 * * *';
-    const dreamCronPattern =
-      this.options.nightlyDreamCron ?? cfg.soul.nightlyDreamCron ?? '0 3 * * *';
+    const {
+      timezone,
+      todoCronPattern,
+      morningCronPattern,
+      eveningCronPattern,
+      dreamCronPattern,
+    } = this.resolveSchedulePatterns(cfg);
+    this.activeScheduleSignature = this.computeScheduleSignature(cfg);
 
     this.cronJobs.push(
       new Cron(todoCronPattern, { timezone, protect: true }, async () => {

@@ -12,6 +12,7 @@ import {
   type TranscriptionResult,
 } from '@kimino/core';
 import type { FetchLike } from './embedding-service.js';
+import { LiveAiEnvResolver } from './env-resolver.js';
 import {
   ResourceTracker,
   createAbortError,
@@ -296,12 +297,14 @@ export class SpeechServiceImpl extends Service implements SpeechService {
   static inject = [KIMINO_SERVICES.CONFIG, KIMINO_SERVICES.HEALTH];
 
   private readonly options: SpeechServiceOptions;
+  private readonly envResolver: LiveAiEnvResolver;
   private readonly tracker: ResourceTracker;
   private readonly ownsTracker: boolean;
 
   constructor(ctx: Context, options: SpeechServiceOptions = {}) {
     super(ctx, KIMINO_SERVICES.SPEECH);
     this.options = options;
+    this.envResolver = new LiveAiEnvResolver(ctx, options.env);
     this.tracker = options.tracker ?? new ResourceTracker();
     this.ownsTracker = options.tracker === undefined;
 
@@ -588,7 +591,7 @@ export class SpeechServiceImpl extends Service implements SpeechService {
     fallbackDurationMs: number | undefined,
     options: TranscribeOptions | undefined,
   ): Promise<TranscriptionResult> {
-    const sourceEnv = this.options.env ?? process.env;
+    const sourceEnv = this.envResolver.getEnv();
     const apiKeyEnv = cfg.cloudFallback.apiKeyEnv.trim();
     const apiKey = apiKeyEnv.length > 0 ? sourceEnv[apiKeyEnv]?.trim() : undefined;
     const hasExplicitBaseUrl = cfg.cloudFallback.baseUrl.trim().length > 0;

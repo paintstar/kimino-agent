@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { applyYamlDocumentPatch } from '@kimino/core';
 import type { LLMTransportAdapter } from '@kimino/ai';
 import type {
   WeixinOfficialTransport,
@@ -15,6 +16,8 @@ import {
   LaunchdServiceManager,
   createKiminoDaemon,
   generateLaunchdPlist,
+  openUrlInDefaultBrowser,
+  renderKiminoStatusText,
   resolveCliEntryPointPath,
   runCli,
   type CliDependencies,
@@ -180,9 +183,12 @@ describe('kimino CLI commands, real host doctor diagnostics, and space-safe laun
         billing: { enableSchedules: false },
         calendar: { enableSchedules: false },
         mail: { autoStartIdle: false },
+        webui: { port: 0 },
       },
     });
     await daemon.start();
+
+    expect(daemon.getWebUiUrl()).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
 
     const ticket = daemon.host.approval.createTicket({
       actionType: 'soul_edit',
@@ -198,6 +204,11 @@ describe('kimino CLI commands, real host doctor diagnostics, and space-safe laun
     const onlineStatus = JSON.parse(onlineStatusRes.stdout) as KiminoStatusReport;
     expect(onlineStatus.online).toBe(true);
     expect(onlineStatus.source).toBe('ipc');
+    expect(onlineStatus.webui.online).toBe(true);
+    expect(onlineStatus.webui.url).toBe(daemon.getWebUiUrl());
+    expect(renderKiminoStatusText(onlineStatus)).toContain(
+      `Web 面板 : 🟢 ${daemon.getWebUiUrl()}`,
+    );
     expect(onlineStatus.soul.pixelBadge).toBe('[✦ 安静待命]');
     expect(onlineStatus.pendingApprovals).toHaveLength(1);
     expect(onlineStatus.pendingApprovals[0]?.token).toBe(ticket.token);
@@ -538,6 +549,7 @@ describe('kimino CLI commands, real host doctor diagnostics, and space-safe laun
         billing: { enableSchedules: false },
         calendar: { enableSchedules: false },
         mail: { autoStartIdle: false },
+        webui: { port: 0 },
         driverAgy: {
           binaryChecker: async () => true,
           processRunner: async (req) => {
@@ -621,5 +633,161 @@ describe('kimino CLI commands, real host doctor diagnostics, and space-safe laun
       daemon.logger.info('rotation-test', `Structured log entry #${i} padding payload for rotation`);
     }
     expect(fs.existsSync(`${daemon.controlPaths.logFilePath}.1`)).toBe(true);
+  });
+
+  it('maps cross-platform browser commands (darwin/win32/linux) and launches "kimino web --open" with zero-threshold auto-init and failure-safe browserOpener', async () => {
+    // 1. Cross-platform `openUrlInDefaultBrowser` command & arguments check
+    const execCalls: Array<{
+      file: string;
+      args: readonly string[];
+      options?: { windowsHide?: boolean };
+    }> = [];
+    const mockBrowserExec = async (
+      file: string,
+      args: readonly string[],
+      options?: { windowsHide?: boolean },
+    ) => {
+      execCalls.push({ file, args, ...(options ? { options } : {}) });
+    };
+
+    await openUrlInDefaultBrowser('http://127.0.0.1:3210', {
+      platform: 'darwin',
+      execFileFn: mockBrowserExec,
+    });
+    await openUrlInDefaultBrowser('http://127.0.0.1:3210', {
+      platform: 'win32',
+      execFileFn: mockBrowserExec,
+    });
+    await openUrlInDefaultBrowser('http://127.0.0.1:3210', {
+      platform: 'linux',
+      execFileFn: mockBrowserExec,
+    });
+
+    expect(execCalls).toEqual([
+      { file: 'open', args: ['http://127.0.0.1:3210'] },
+      {
+        file: 'cmd',
+        args: ['/c', 'start', '', 'http://127.0.0.1:3210'],
+        options: { windowsHide: true },
+      },
+      { file: 'xdg-open', args: ['http://127.0.0.1:3210'] },
+    ]);
+
+    await expect(
+      openUrlInDefaultBrowser('file:///etc/passwd', {
+        platform: 'darwin',
+        execFileFn: mockBrowserExec,
+      }),
+    ).rejects.toThrow(/Refusing to open non-HTTP/);
+
+    // 2. Validate invalid `--port` rejection
+    const badPortRes = await execCliCapture(['web', '-p', '70000'], {
+      homeDir: sandboxDir,
+    });
+    expect(badPortRes.exitCode).toBe(1);
+    expect(badPortRes.stderr).toContain('无效端口号');
+
+    // 3. Brand-new empty homeDir WITHOUT running `kimino init` first:
+    //    `kimino web -p 0 --host 127.0.0.1 --open` auto-initializes config.yaml, .env (0600), and SOUL.md,
+    //    serves real HTTP HTML, invokes `browserOpener`, and shuts down cleanly over IPC `kimino stop`!
+    const freshHome = path.join(sandboxDir, 'fresh-web-home');
+    fs.mkdirSync(freshHome, { recursive: true });
+
+    const openedUrls: string[] = [];
+    let fetchedHtml = '';
+
+    const webRes = await execCliCapture(['web', '-p', '0', '--host', '127.0.0.1', '--open'], {
+      homeDir: freshHome,
+      env: {},
+      daemonOptions: {
+        plugins: {
+          storageLocal: { watch: false },
+          soul: { proactive: { enableSchedules: false } },
+          acgRadar: { enableSchedules: false },
+          feeds: { enableSchedules: false },
+          billing: { enableSchedules: false },
+          calendar: { enableSchedules: false },
+          mail: { autoStartIdle: false },
+          driverAgy: { binaryChecker: async () => false },
+          driverCodex: { binaryChecker: async () => false },
+          driverCc: { binaryChecker: async () => false },
+        },
+      },
+      browserOpener: async (url) => {
+        openedUrls.push(url);
+        const resp = await fetch(url);
+        expect(resp.status).toBe(200);
+        fetchedHtml = await resp.text();
+        // Gracefully stop the foreground `kimino web` session via `kimino stop`
+        const stopOut = await execCliCapture(['stop'], { homeDir: freshHome });
+        expect(stopOut.exitCode).toBe(0);
+      },
+    });
+
+    expect(webRes.exitCode).toBe(0);
+    expect(openedUrls).toHaveLength(1);
+    expect(openedUrls[0]).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+    expect(webRes.stdout).toContain(`🌐 Local Web Console ready: ${openedUrls[0]}`);
+    expect(fetchedHtml.toLowerCase()).toContain('<!doctype html>');
+
+    // Verify auto-init created `.kimino/config.yaml`, `.kimino/.env` (0600), and `kimino-vault/soul/SOUL.md`
+    const autoCfgPath = path.join(freshHome, '.kimino', 'config.yaml');
+    const autoEnvPath = path.join(freshHome, '.kimino', '.env');
+    const autoSoulPath = path.join(freshHome, 'kimino-vault', 'soul', 'SOUL.md');
+    expect(fs.existsSync(autoCfgPath)).toBe(true);
+    expect(fs.existsSync(autoEnvPath)).toBe(true);
+    expect(fs.statSync(autoEnvPath).mode & 0o777).toBe(0o600);
+    expect(fs.existsSync(autoSoulPath)).toBe(true);
+
+    // 4. Even if `webui.enabled: false` in config.yaml AND `browserOpener` fails (e.g. headless SSH),
+    //    `kimino web --open` forces `webui.enabled = true`, logs a friendly warning, and NEVER crashes!
+    const customSoulMarker = '\n<!-- user-custom-soul-preserved -->\n';
+    fs.appendFileSync(autoSoulPath, customSoulMarker, 'utf8');
+    fs.writeFileSync(
+      autoCfgPath,
+      applyYamlDocumentPatch(fs.readFileSync(autoCfgPath, 'utf8'), {
+        webui: { enabled: false },
+      }),
+      'utf8',
+    );
+
+    let aliveInsideOnReady = false;
+    const headlessWebRes = await execCliCapture(['web', '-p', '0', '--open'], {
+      homeDir: freshHome,
+      env: {},
+      doctorBinaryRunner: async (cmd) => ({
+        available: true,
+        versionOutput: `${cmd} 1.0.0-test`,
+      }),
+      daemonOptions: {
+        plugins: {
+          storageLocal: { watch: false },
+          soul: { proactive: { enableSchedules: false } },
+          acgRadar: { enableSchedules: false },
+          feeds: { enableSchedules: false },
+          billing: { enableSchedules: false },
+          calendar: { enableSchedules: false },
+          mail: { autoStartIdle: false },
+          driverAgy: { binaryChecker: async () => false },
+          driverCodex: { binaryChecker: async () => false },
+          driverCc: { binaryChecker: async () => false },
+        },
+      },
+      browserOpener: async () => {
+        throw new Error('spawn xdg-open ENOENT');
+      },
+      onWebReady: async ({ url, daemon: runningDaemon }) => {
+        aliveInsideOnReady = Boolean(runningDaemon?.isRunning);
+        const ping = await fetch(`${url}/api/overview`);
+        expect(ping.status).toBe(200);
+        await runningDaemon?.stop();
+      },
+    });
+
+    expect(headlessWebRes.exitCode).toBe(0);
+    expect(aliveInsideOnReady).toBe(true);
+    expect(headlessWebRes.stderr).toContain('未能自动打开系统默认浏览器');
+    // Existing customized SOUL.md was strictly preserved!
+    expect(fs.readFileSync(autoSoulPath, 'utf8')).toContain(customSoulMarker);
   });
 });

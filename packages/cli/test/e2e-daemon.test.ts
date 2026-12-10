@@ -301,7 +301,7 @@ function countResourceKinds(resources: readonly string[]): Record<string, number
   return counts;
 }
 
-describe('KiminoDaemon Full-Stack 16-Plugin E2E Integration (Pairing, ACG Radar, Two-Touch Git Worktree, Zero Leaks)', () => {
+describe('KiminoDaemon Full-Stack 17-Plugin E2E Integration (Pairing, ACG Radar, Two-Touch Git Worktree, WebUI, Zero Leaks)', () => {
   let sandboxDir: string;
   let daemon: KiminoDaemon | null = null;
 
@@ -318,7 +318,7 @@ describe('KiminoDaemon Full-Stack 16-Plugin E2E Integration (Pairing, ACG Radar,
     fs.rmSync(sandboxDir, { recursive: true, force: true });
   });
 
-  it('runs all 16 plugins end-to-end: anti-dup pairing -> IPC approve -> Todo -> ACG codes & concert CalDAV -> Two-Touch worktree merge with dirty base repo -> zero resource leaks on stop()', async () => {
+  it('runs all 17 plugins end-to-end: anti-dup pairing -> IPC approve -> Todo -> ACG codes & concert CalDAV -> Two-Touch worktree merge with dirty base repo -> zero resource leaks on stop()', async () => {
     const vaultDir = path.join(sandboxDir, 'vault');
     const runtimeDir = path.join(sandboxDir, 'rt');
     const demoRepoDir = path.join(sandboxDir, 'demo-repo');
@@ -747,6 +747,9 @@ describe('KiminoDaemon Full-Stack 16-Plugin E2E Integration (Pairing, ACG Radar,
           transport: weixinTransport,
           now: activeDaytimeNow,
         },
+        webui: {
+          port: 0,
+        },
       },
     } as Parameters<typeof createKiminoDaemon>[0]);
 
@@ -754,13 +757,16 @@ describe('KiminoDaemon Full-Stack 16-Plugin E2E Integration (Pairing, ACG Radar,
 
     expect(fs.existsSync(daemon.socketPath)).toBe(true);
     expect(fs.existsSync(daemon.pidPath)).toBe(true);
+    expect(daemon.getWebUiUrl()).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
 
     const ipc = new DaemonIpcClient({ socketPath: daemon.socketPath });
     const liveStatus = await ipc.call<KiminoStatusReport>('status');
     expect(liveStatus.online).toBe(true);
+    expect(liveStatus.webui.online).toBe(true);
+    expect(liveStatus.webui.url).toBe(daemon.getWebUiUrl());
     expect(liveStatus.soul.pixelBadge).toBe('[✦ 安静待命]');
 
-    // Verify all 16 core business plugins are mounted and tracked in `kimino.health`
+    // Verify all 17 core business plugins are mounted and tracked in `kimino.health`
     const reportedPluginIds = new Set(liveStatus.plugins.map((p) => p.pluginId));
     for (const expectedPluginId of KIMINO_CORE_PLUGIN_TOPOLOGY) {
       expect(reportedPluginIds.has(expectedPluginId)).toBe(true);

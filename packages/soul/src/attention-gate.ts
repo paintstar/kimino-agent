@@ -84,18 +84,32 @@ export class AttentionGateServiceImpl extends Service implements AttentionGateSe
   private readonly digestQueue: ProactiveNotificationCandidate[] = [];
   private readonly lastChatIdByChannel = new Map<ChannelId, string>();
   private digestWriteChain: Promise<void> = Promise.resolve();
+  private lastConfiguredDefaultChattiness: ChattinessTier;
 
   constructor(ctx: Context, options: AttentionGateOptions = {}) {
     super(ctx, KIMINO_SERVICES.ATTENTION);
     this.options = options;
     this.nowFn = options.now ?? (() => new Date());
     this.maxDigestSize = options.maxDigestSize ?? 200;
+    this.lastConfiguredDefaultChattiness = this.getConfig().attention.defaultChattiness;
 
     this.loadPersistedDigestSync();
 
     ctx.on('kimino/proactive-candidate', async (candidate) => {
       await this.handleProactiveCandidate(candidate);
     });
+
+    ctx.effect(() => {
+      const disposeConfigReload = ctx.on('kimino/config-reloaded', (nextCfg) => {
+        if (nextCfg.attention.defaultChattiness !== this.lastConfiguredDefaultChattiness) {
+          this.lastConfiguredDefaultChattiness = nextCfg.attention.defaultChattiness;
+          void this.setChattiness(nextCfg.attention.defaultChattiness).catch(() => undefined);
+        }
+      });
+      return () => {
+        disposeConfigReload();
+      };
+    }, 'kimino.attention:config-reload');
   }
 
   getChattiness(): ChattinessTier {

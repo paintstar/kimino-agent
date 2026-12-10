@@ -20,6 +20,10 @@ import {
   loadWeixinSession,
   resolveWeixinSessionFilePath,
 } from '@kimino/channel-weixin-official';
+import {
+  KIMINO_WEBUI_SERVICE,
+  type WebUiService,
+} from '@kimino/plugin-webui';
 import { KIMINO_ACG_RADAR_SERVICE, type AcgRadarService } from '@kimino/sub-acg-radar';
 import { KIMINO_BILLING_SERVICE, type BillingSubscriptionService } from '@kimino/sub-billing';
 import {
@@ -46,6 +50,14 @@ export interface ChannelStatusSummary {
   detail: string;
 }
 
+export interface WebUiStatusSummary {
+  enabled: boolean;
+  online: boolean;
+  host: string;
+  port: number;
+  url: string | null;
+}
+
 export interface KiminoStatusReport {
   online: boolean;
   source: 'ipc' | 'offline_snapshot';
@@ -54,6 +66,7 @@ export interface KiminoStatusReport {
   uptimeMs: number | null;
   runtimeDir: string;
   vaultDir: string;
+  webui: WebUiStatusSummary;
   soul: {
     name: string;
     displayName: string;
@@ -141,6 +154,36 @@ export async function buildLiveStatusReport(
     host.channels.listAdapters().map((a) => a.channelId),
   );
 
+  const webuiSvc = (
+    host.ctx as unknown as { get(k: string): WebUiService | undefined }
+  ).get(KIMINO_WEBUI_SERVICE);
+  const webuiOnline = Boolean(webuiSvc?.isRunning());
+  const webuiUrl = webuiOnline && webuiSvc ? webuiSvc.getBaseUrl() : null;
+  const webuiPort =
+    webuiOnline && webuiSvc && webuiSvc.getPort() > 0
+      ? webuiSvc.getPort()
+      : cfg.webui.port;
+  let webuiHost = cfg.webui.host;
+  if (webuiUrl) {
+    try {
+      webuiHost = new URL(webuiUrl).hostname.replace(/^\[|\]$/g, '');
+    } catch {
+      webuiHost = cfg.webui.host;
+    }
+  }
+  const webuiHealth = healthMap.get('plugin-webui');
+  const webuiDisabledByOverride =
+    !webuiOnline &&
+    webuiHealth?.state === 'stopped' &&
+    Boolean(webuiHealth.message?.toLowerCase().includes('disabled'));
+  const webui: WebUiStatusSummary = {
+    enabled: webuiDisabledByOverride ? false : webuiOnline || cfg.webui.enabled,
+    online: webuiOnline,
+    host: webuiHost,
+    port: webuiPort,
+    url: webuiUrl,
+  };
+
   const wxSession = await loadWeixinSession(resolveWeixinSessionFilePath(cfg));
 
   const buildChannelSummary = (
@@ -219,6 +262,7 @@ export async function buildLiveStatusReport(
     uptimeMs: Math.max(0, nowMs - meta.startedAt.getTime()),
     runtimeDir: cfg.paths.runtimeDir,
     vaultDir: cfg.paths.vaultDir,
+    webui,
     soul: {
       name: cfg.soul.name?.trim() || 'Kimino',
       displayName: cfg.soul.displayName?.trim() || 'Kimino',
@@ -465,6 +509,13 @@ export async function collectKiminoStatus(options: {
     uptimeMs: null,
     runtimeDir: config.paths.runtimeDir,
     vaultDir: config.paths.vaultDir,
+    webui: {
+      enabled: config.webui.enabled,
+      online: false,
+      host: config.webui.host,
+      port: config.webui.port,
+      url: null,
+    },
     soul: {
       name: config.soul.name?.trim() || 'Kimino',
       displayName: config.soul.displayName?.trim() || 'Kimino',
@@ -516,12 +567,21 @@ export function renderKiminoStatusText(report: KiminoStatusReport): string {
   const daemonLine = report.online
     ? `🟢 ONLINE  (PID ${report.pid}, uptime ${formatDuration(report.uptimeMs)})`
     : '⚪ OFFLINE (只读快照 / daemon 未运行)';
+  const webuiLine =
+    report.webui.online && report.webui.url
+      ? `🟢 ${report.webui.url}`
+      : !report.webui.enabled
+        ? '⚪ 未启用 (webui.enabled=false)'
+        : report.online
+          ? `🔴 未就绪 (${report.webui.host}:${report.webui.port})`
+          : `⚪ 未运行 (配置 http://${report.webui.host}:${report.webui.port}，可执行 "kimino web --open" 启动)`;
 
   const lines: string[] = [
     '======================================================================',
     `  ${report.soul.pixelBadge}  ${report.soul.displayName} (${report.soul.name}) — kimino-agent 状态总览`,
     '======================================================================',
     `守护进程 : ${daemonLine}`,
+    `Web 面板 : ${webuiLine}`,
     `像素形态 : ${report.soul.pixelBadge} (${report.soul.pixelState} — ${badgeInfo?.labelZh ?? ''})`,
     `活泼度档 : ${report.soul.chattinessLabel}`,
     `活跃渠道 : ${report.soul.lastActiveChannel ?? '暂无'}${report.soul.lastUserInteractionAt ? ` (${report.soul.lastUserInteractionAt})` : ''}`,

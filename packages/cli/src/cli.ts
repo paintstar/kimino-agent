@@ -1,7 +1,9 @@
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
+import path from 'node:path';
 import {
+  expandHomePath,
   loadKiminoConfig,
   type ApprovalDecision,
   type ApprovalTicket,
@@ -23,6 +25,7 @@ import {
   createKiminoDaemon,
   type CreateKiminoDaemonOptions,
   type KiminoDaemon,
+  type KiminoDaemonPluginOverrides,
 } from './daemon.js';
 import {
   renderKiminoDoctorText,
@@ -44,6 +47,7 @@ import {
 import {
   collectKiminoStatus,
   renderKiminoStatusText,
+  type KiminoStatusReport,
 } from './status.js';
 import {
   isProcessAlive,
@@ -51,6 +55,66 @@ import {
   readPidFile,
   resolveRuntimeControlPaths,
 } from './utils.js';
+
+export type BrowserOpener = (url: string) => Promise<void> | void;
+
+export type BrowserExecFileRunner = (
+  file: string,
+  args: readonly string[],
+  options?: { windowsHide?: boolean },
+) => Promise<void>;
+
+const defaultBrowserExecFileRunner: BrowserExecFileRunner = (file, args, options) => {
+  return new Promise<void>((resolve, reject) => {
+    execFile(
+      file,
+      [...args],
+      {
+        timeout: 5_000,
+        ...(options?.windowsHide ? { windowsHide: true } : {}),
+      },
+      (error) => {
+        if (error) {
+          reject(error);
+          return;
+        }
+        resolve();
+      },
+    );
+  });
+};
+
+/**
+ * Opens an HTTP(S) URL in the operating system's default browser across macOS, Windows, and Linux:
+ * - `darwin`: `execFile('open', [url])`
+ * - `win32`: `execFile('cmd', ['/c', 'start', '', url], { windowsHide: true })`
+ * - `linux` / other POSIX: `execFile('xdg-open', [url])`
+ */
+export async function openUrlInDefaultBrowser(
+  url: string,
+  options: {
+    platform?: NodeJS.Platform;
+    execFileFn?: BrowserExecFileRunner;
+  } = {},
+): Promise<void> {
+  const trimmed = url.trim();
+  if (!/^https?:\/\//i.test(trimmed)) {
+    throw new Error(`Refusing to open non-HTTP(S) URL: "${trimmed}"`);
+  }
+
+  const platform = options.platform ?? process.platform;
+  const runner = options.execFileFn ?? defaultBrowserExecFileRunner;
+
+  if (platform === 'darwin') {
+    await runner('open', [trimmed]);
+    return;
+  }
+  if (platform === 'win32') {
+    await runner('cmd', ['/c', 'start', '', trimmed], { windowsHide: true });
+    return;
+  }
+  await runner('xdg-open', [trimmed]);
+}
 
 export interface CliDependencies {
   homeDir?: string;
@@ -62,6 +126,8 @@ export interface CliDependencies {
   launchctlRunner?: LaunchctlRunner;
   doctorBinaryRunner?: BinaryProbeRunner;
   weixinTransport?: WeixinOfficialTransport;
+  browserOpener?: BrowserOpener;
+  onWebReady?: (info: { url: string; daemon?: KiminoDaemon }) => Promise<void> | void;
   daemonOptions?: Partial<CreateKiminoDaemonOptions>;
   chatOptions?: Partial<RunKiminoChatOptions>;
 }
@@ -82,6 +148,74 @@ function buildConfigLoadOptions(
     ...(flags.envFile ? { envPath: flags.envFile } : {}),
     ...(deps.homeDir ? { homeDir: deps.homeDir } : {}),
     ...(deps.env ? { env: deps.env } : {}),
+  };
+}
+
+/**
+ * Ensures `config.yaml`, `.env` (`0600`), and Vault `SOUL.md` seeds exist before launching
+ * `kimino web` or `kimino start`. Strictly create-if-missing (`overwriteConfig: false`),
+ * never overwriting existing configuration or user-customized `SOUL.md`.
+ */
+function ensureAutoInitializedForDaemon(
+  flags: GlobalCliFlags,
+  deps: CliDependencies,
+  writeOut: (msg?: string) => void,
+): { configPath: string; envPath: string } {
+  const homeDir = deps.homeDir ?? os.homedir();
+  const defaultCfgPath = path.resolve(expandHomePath('~/.kimino/config.yaml', homeDir));
+  const targetConfigPath = flags.config
+    ? path.resolve(expandHomePath(flags.config, homeDir))
+    : defaultCfgPath;
+  const isCustomCfgLocation = Boolean(flags.config) && targetConfigPath !== defaultCfgPath;
+  const inferredRuntimeDir = isCustomCfgLocation
+    ? path.dirname(targetConfigPath)
+    : path.resolve(expandHomePath('~/.kimino', homeDir));
+  const targetEnvPath = flags.envFile
+    ? path.resolve(expandHomePath(flags.envFile, homeDir))
+    : path.join(inferredRuntimeDir, '.env');
+
+  let existingVaultDir: string | undefined;
+  let existingRuntimeDir: string | undefined;
+  if (fs.existsSync(targetConfigPath)) {
+    try {
+      const preloaded = loadKiminoConfig({
+        configPath: targetConfigPath,
+        envPath: targetEnvPath,
+        homeDir,
+        allowMissingConfigFile: true,
+        ...(deps.env ? { env: deps.env } : {}),
+      });
+      existingVaultDir = preloaded.paths.vaultDir;
+      existingRuntimeDir = preloaded.paths.runtimeDir;
+    } catch {
+      // Defer YAML syntax validation errors to normal config loading
+    }
+  }
+
+  if (!fs.existsSync(targetConfigPath) || !fs.existsSync(targetEnvPath)) {
+    const result = initializeKiminoEnvironment({
+      homeDir,
+      ...(existingRuntimeDir
+        ? { runtimeDir: existingRuntimeDir }
+        : isCustomCfgLocation
+          ? { runtimeDir: inferredRuntimeDir }
+          : {}),
+      ...(existingVaultDir ? { vaultDir: existingVaultDir } : {}),
+      configPath: targetConfigPath,
+      envPath: targetEnvPath,
+      overwriteConfig: false,
+    });
+
+    if (result.createdConfig || result.createdEnv) {
+      writeOut(
+        `✨ 已自动初始化运行环境: ${result.configPath} & .env (0600) & Vault (${result.vaultDir})`,
+      );
+    }
+  }
+
+  return {
+    configPath: targetConfigPath,
+    envPath: targetEnvPath,
   };
 }
 
@@ -276,10 +410,11 @@ export function createCliProgram(deps: CliDependencies = {}): Command {
   // 2. `kimino start [--foreground]`
   program
     .command('start')
-    .description('启动 kimino-agent 全系统守护进程（挂载全部 16 个核心插件）')
+    .description('启动 kimino-agent 全系统守护进程（挂载全部 17 个核心插件含本地 Web 控制台）')
     .option('--foreground', '在当前前台终端运行守护进程（供调试或 launchd 托管使用）', false)
     .action(async (cmdOpts: { foreground?: boolean }) => {
       const globals = getGlobalFlags();
+      ensureAutoInitializedForDaemon(globals, deps, writeOut);
       const cfgOpts = buildConfigLoadOptions(globals, deps, true);
       const config = loadKiminoConfig(cfgOpts);
       const control = resolveRuntimeControlPaths(
@@ -301,6 +436,7 @@ export function createCliProgram(deps: CliDependencies = {}): Command {
           homeDir: deps.homeDir,
           configOptions: cfgOpts,
           installSignalHandlers: true,
+          ...(deps.doctorBinaryRunner ? { doctorBinaryRunner: deps.doctorBinaryRunner } : {}),
           loggerOptions: {
             consoleStream: out,
           },
@@ -308,16 +444,13 @@ export function createCliProgram(deps: CliDependencies = {}): Command {
         });
 
         await daemon.start();
+        const webUrl = daemon.getWebUiUrl();
+        if (webUrl) {
+          writeOut(`🌐 Local Web Console ready: ${webUrl}`);
+        }
 
         // Wait until daemon stops via SIGINT / SIGTERM / IPC `stop`
-        await new Promise<void>((resolve) => {
-          const checkTimer = setInterval(() => {
-            if (!daemon.isRunning) {
-              clearInterval(checkTimer);
-              resolve();
-            }
-          }, 200);
-        });
+        await daemon.waitForStop();
         return;
       }
 
@@ -344,7 +477,17 @@ export function createCliProgram(deps: CliDependencies = {}): Command {
       while (Date.now() < deadline) {
         if (await ipc.isOnline(300)) {
           const ping = await ipc.call<{ pid: number }>('ping');
+          let liveWebUrl: string | null = null;
+          try {
+            const liveStatus = await ipc.call<KiminoStatusReport>('status');
+            liveWebUrl = liveStatus.webui?.url ?? null;
+          } catch {
+            // Ignore transient status lookup failure
+          }
           writeOut(`🚀 kimino-agent 守护进程已在后台启动 (PID ${ping.pid})`);
+          if (liveWebUrl) {
+            writeOut(`   🌐 Local Web Console ready: ${liveWebUrl}`);
+          }
           writeOut(`   IPC Socket : ${control.socketPath}`);
           writeOut(`   运行日志   : ${control.logFilePath}`);
           return;
@@ -355,6 +498,122 @@ export function createCliProgram(deps: CliDependencies = {}): Command {
       throw new Error(
         `后台守护进程在 8 秒内未就绪，请执行 "kimino logs" 检查 ${control.logFilePath}`,
       );
+    });
+
+  // 2b. `kimino web [-p <port>] [--host <host>] [--open]`
+  program
+    .command('web')
+    .description('一键启动本地可视化 Web 控制台（自动初始化环境、网页填 Key 零重启生效、扫码与在线对话）')
+    .option('-p, --port <port>', '覆盖监听端口 (默认读取 config.webui.port，即 3210)')
+    .option('--host <host>', '覆盖监听地址 (默认 127.0.0.1)')
+    .option('--open', '启动就绪后自动调用系统默认浏览器打开面板 URL', false)
+    .action(async (cmdOpts: { port?: string; host?: string; open?: boolean }) => {
+      let overridePort: number | undefined;
+      if (cmdOpts.port !== undefined) {
+        const rawPort = String(cmdOpts.port).trim();
+        const parsedPort = /^\d+$/.test(rawPort) ? Number.parseInt(rawPort, 10) : Number.NaN;
+        if (!Number.isInteger(parsedPort) || parsedPort < 0 || parsedPort > 65535) {
+          throw new Error(`无效端口号 "${cmdOpts.port}"（必须为 0..65535 之间的整数）`);
+        }
+        overridePort = parsedPort;
+      }
+
+      let overrideHost: string | undefined;
+      if (cmdOpts.host !== undefined) {
+        const trimmedHost = String(cmdOpts.host).trim();
+        if (!trimmedHost) {
+          throw new Error('--host 监听地址不能为空');
+        }
+        overrideHost = trimmedHost;
+      }
+
+      const openBrowserSafely = async (targetUrl: string): Promise<void> => {
+        const opener: BrowserOpener =
+          deps.browserOpener ?? ((u) => openUrlInDefaultBrowser(u));
+        try {
+          await opener(targetUrl);
+        } catch (err) {
+          const reason = err instanceof Error ? err.message : String(err);
+          writeErr(
+            `⚠️ 未能自动打开系统默认浏览器 (${reason})，请在浏览器中手动访问: ${targetUrl}`,
+          );
+        }
+      };
+
+      const globals = getGlobalFlags();
+      ensureAutoInitializedForDaemon(globals, deps, writeOut);
+      const cfgOpts = buildConfigLoadOptions(globals, deps, true);
+      const config = loadKiminoConfig(cfgOpts);
+      const control = resolveRuntimeControlPaths(
+        config.paths.runtimeDir,
+        deps.homeDir ?? os.homedir(),
+      );
+      const ipc = new DaemonIpcClient({ socketPath: control.socketPath });
+
+      if (await ipc.isOnline()) {
+        const liveStatus = await ipc.call<KiminoStatusReport>('status');
+        if (liveStatus.webui?.online && liveStatus.webui.url) {
+          writeOut(
+            `🌐 Local Web Console ready: ${liveStatus.webui.url} (守护进程已在运行中 PID ${liveStatus.pid ?? '-'})`,
+          );
+          if (cmdOpts.open) {
+            await openBrowserSafely(liveStatus.webui.url);
+          }
+          await deps.onWebReady?.({ url: liveStatus.webui.url });
+          return;
+        }
+        throw new Error(
+          `守护进程已在运行中 (PID ${liveStatus.pid ?? 'unknown'}) 但 Web 控制台当前未启用，请先执行 "kimino stop" 后再运行 "kimino web"。`,
+        );
+      }
+
+      const baseDaemonOpts = deps.daemonOptions ?? {};
+      const mergedPlugins: KiminoDaemonPluginOverrides = {
+        ...baseDaemonOpts.plugins,
+        webui: {
+          ...baseDaemonOpts.plugins?.webui,
+          enabled: true,
+          ...(overrideHost !== undefined ? { host: overrideHost } : {}),
+          ...(overridePort !== undefined ? { port: overridePort } : {}),
+        },
+      };
+
+      const daemon: KiminoDaemon = createKiminoDaemon({
+        configPath: globals.config,
+        envPath: globals.envFile,
+        homeDir: deps.homeDir,
+        configOptions: cfgOpts,
+        installSignalHandlers: true,
+        ...(deps.doctorBinaryRunner ? { doctorBinaryRunner: deps.doctorBinaryRunner } : {}),
+        loggerOptions: {
+          consoleStream: out,
+        },
+        ...baseDaemonOpts,
+        plugins: mergedPlugins,
+      });
+
+      await daemon.start();
+      const webUrl = daemon.getWebUiUrl();
+      if (!webUrl) {
+        const healthErr = daemon.host.health.getHealth('plugin-webui')?.lastError;
+        await daemon.stop();
+        throw new Error(
+          `Web 控制台启动失败${healthErr ? `: ${healthErr}` : ''}（可尝试使用 "-p <port>" 指定其他端口）`,
+        );
+      }
+
+      writeOut(`🌐 Local Web Console ready: ${webUrl}`);
+      writeOut('   提示: 按 Ctrl+C 或在另一终端执行 "kimino stop" 可优雅关闭守护进程。');
+
+      if (cmdOpts.open) {
+        await openBrowserSafely(webUrl);
+      }
+
+      if (daemon.isRunning && deps.onWebReady) {
+        await deps.onWebReady({ url: webUrl, daemon });
+      }
+
+      await daemon.waitForStop();
     });
 
   // 3. `kimino stop`
