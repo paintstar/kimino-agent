@@ -2,7 +2,10 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   ApprovalRequiredError,
   KiminoHost,
+  TRUSTED_LOCAL_APPROVAL_PRINCIPALS,
+  type ApprovalPersistenceAdapter,
   type ApprovalTicket,
+  type ApprovalTicketPersistenceRecord,
 } from '../src/index.js';
 
 describe('ApprovalService Physical Security Gate', () => {
@@ -203,5 +206,198 @@ describe('ApprovalService Physical Security Gate', () => {
     }
 
     expect(host.approval.getTicket(ticket.token)?.status).toBe('expired');
+  });
+
+  it('allows trusted local control-plane principals (webui-local / cli-local) to resolve IM-bound tickets while blocking external IM sender hijacking', () => {
+    expect(TRUSTED_LOCAL_APPROVAL_PRINCIPALS.has('cli-local')).toBe(true);
+    expect(TRUSTED_LOCAL_APPROVAL_PRINCIPALS.has('webui-local')).toBe(true);
+
+    const feishuTicket = host.approval.createTicket({
+      actionType: 'soul_edit',
+      summary: 'Apply SOUL.md persona refinement proposal',
+      payload: { proposalId: 'prop_webui_1' },
+      boundChannel: 'feishu',
+      boundSenderId: 'ou_feishu_owner',
+    });
+
+    // External IM attacker with a different senderId MUST still be blocked
+    expect(() =>
+      host.approval.resolveByCallback({
+        token: feishuTicket.token,
+        decision: 'approve',
+        channel: 'feishu',
+        senderId: 'ou_group_bystander',
+      }),
+    ).toThrowError(ApprovalRequiredError);
+
+    // External IM attacker spoofing senderId === 'webui-local' on an external IM channel MUST be blocked
+    expect(() =>
+      host.approval.resolveByCallback({
+        token: feishuTicket.token,
+        decision: 'approve',
+        channel: 'telegram',
+        senderId: 'webui-local',
+      }),
+    ).toThrowError(ApprovalRequiredError);
+
+    // Unrecognized principal on webui channel MUST also be blocked
+    expect(() =>
+      host.approval.resolveByCallback({
+        token: feishuTicket.token,
+        decision: 'approve',
+        channel: 'webui',
+        senderId: 'webui-anonymous',
+      }),
+    ).toThrowError(ApprovalRequiredError);
+
+    // Trusted local WebUI principal ('webui', 'webui-local') resolves Feishu-bound ticket cleanly
+    const resolvedByWebui = host.approval.resolveByCallback({
+      token: feishuTicket.token,
+      decision: 'approve',
+      channel: 'webui',
+      senderId: 'webui-local',
+    });
+    expect(resolvedByWebui.status).toBe('approved');
+    expect(resolvedByWebui.resolvedByChannel).toBe('webui');
+    expect(resolvedByWebui.resolvedBySenderId).toBe('webui-local');
+
+    const consumed = host.approval.consumeApprovedTicket(feishuTicket.token, 'soul_edit');
+    expect(consumed.status).toBe('consumed');
+
+    // Numeric reply cross-channel resolution: external IM stranger blocked, cli-local allowed
+    const wxBoundTicket = host.approval.createTicket({
+      actionType: 'worker_merge',
+      summary: 'Merge branch feat/core-hardening',
+      payload: { taskId: 'wrk_77' },
+      boundChannel: 'weixin-official',
+      boundSenderId: 'wxid_owner_1',
+    });
+
+    expect(
+      host.approval.resolveByNumericReply({
+        channel: 'qq-official',
+        senderId: 'cli-local',
+        code: '1',
+      }),
+    ).toBeUndefined();
+
+    const resolvedByCliNumeric = host.approval.resolveByNumericReply({
+      channel: 'cli',
+      senderId: 'cli-local',
+      code: '1',
+    });
+    expect(resolvedByCliNumeric?.status).toBe('approved');
+    expect(resolvedByCliNumeric?.selectedOptionKey).toBe('merge');
+    expect(resolvedByCliNumeric?.resolvedByChannel).toBe('cli');
+    expect(resolvedByCliNumeric?.resolvedBySenderId).toBe('cli-local');
+  });
+
+  it('hydrates unexpired tickets across restart via ApprovalPersistenceAdapter, marks stale ones expired, and detaches cleanly', async () => {
+    const backingStore = new Map<string, ApprovalTicketPersistenceRecord>();
+    let upsertCallsAfterDetach = 0;
+    let detached = false;
+
+    const adapter: ApprovalPersistenceAdapter = {
+      loadAll() {
+        return Array.from(backingStore.values(), (rec) => structuredClone(rec));
+      },
+      upsert(record) {
+        if (detached) {
+          upsertCallsAfterDetach += 1;
+        }
+        backingStore.set(record.token, structuredClone(record));
+      },
+    };
+
+    const detach1 = host.approval.attachPersistence(adapter);
+
+    const survivingPending = host.approval.createTicket({
+      actionType: 'mail_send',
+      summary: 'Send quarterly report draft',
+      payload: { draftId: 'd_survive' },
+      boundChannel: 'feishu',
+      boundSenderId: 'ou_owner_1',
+      ttlSeconds: 600,
+    });
+
+    const survivingApproved = host.approval.createTicket({
+      actionType: 'worker_plan',
+      summary: 'Execute approved plan in worktree',
+      payload: { taskId: 't_approved' },
+      ttlSeconds: 600,
+    });
+    host.approval.resolveByCallback({
+      token: survivingApproved.token,
+      decision: 'approve',
+      channel: 'cli',
+      senderId: 'cli-local',
+    });
+
+    const expiringOffline = host.approval.createTicket({
+      actionType: 'mail_delete',
+      summary: 'Delete spam message',
+      payload: { mailId: 'm_short' },
+      ttlSeconds: 30,
+    });
+
+    expect(backingStore.get(survivingPending.token)?.status).toBe('pending');
+    expect(backingStore.get(survivingApproved.token)?.status).toBe('approved');
+    expect(backingStore.get(expiringOffline.token)?.status).toBe('pending');
+
+    detach1();
+    await host.stop();
+
+    // Advance clock by 45s while daemon is offline so `expiringOffline` expires
+    currentTimeMs += 45_000;
+
+    host = new KiminoHost({
+      configOptions: { configObject: {}, env: {} },
+      approvalOptions: {
+        defaultTtlSeconds: 300,
+        cleanupIntervalMs: 30_000,
+        now: () => new Date(currentTimeMs),
+      },
+    });
+    await host.start();
+
+    const detach2 = host.approval.attachPersistence(adapter);
+
+    // Offline-expired ticket was marked `expired` in storage and NOT hydrated as active
+    expect(backingStore.get(expiringOffline.token)?.status).toBe('expired');
+    expect(host.approval.getTicket(expiringOffline.token)).toBeUndefined();
+
+    // Unexpired pending ticket is hydrated and can be resolved & consumed
+    const pendingList = host.approval.listPendingTickets();
+    expect(pendingList.map((t) => t.token)).toEqual([survivingPending.token]);
+
+    host.approval.resolveByCallback({
+      token: survivingPending.token,
+      decision: 'approve',
+      channel: 'webui',
+      senderId: 'webui-local',
+    });
+    expect(backingStore.get(survivingPending.token)?.status).toBe('approved');
+
+    host.approval.consumeApprovedTicket(survivingPending.token, 'mail_send');
+    expect(backingStore.get(survivingPending.token)?.status).toBe('consumed');
+
+    // Unexpired pre-approved ticket can be consumed immediately after restart
+    const consumedAfterRestart = host.approval.consumeApprovedTicket<{ taskId: string }>(
+      survivingApproved.token,
+      'worker_plan',
+    );
+    expect(consumedAfterRestart.payload.taskId).toBe('t_approved');
+    expect(backingStore.get(survivingApproved.token)?.status).toBe('consumed');
+
+    // Detaching adapter prevents any subsequent writes (e.g. after storage plugin unloads)
+    detach2();
+    detached = true;
+
+    host.approval.createTicket({
+      actionType: 'soul_edit',
+      summary: 'Post-detach in-memory ticket',
+      payload: { proposalId: 'p_mem' },
+    });
+    expect(upsertCallsAfterDetach).toBe(0);
   });
 });

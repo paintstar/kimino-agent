@@ -9,11 +9,14 @@ import {
   KIMINO_SERVICES,
   KiminoHost,
   SECRET_MASK,
+  applyYamlDocumentPatch,
   inspectEnvSecrets,
   loadKiminoConfig,
   maskSecretValue,
   upsertEnvFileSecrets,
   type KiminoConfig,
+  type LLMGenerateResponse,
+  type LLMMessage,
 } from '../src/index.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -385,5 +388,148 @@ describe('KiminoConfigService Lossless YAML Patch & Hot-Reload', () => {
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it('protects ${ENV_VAR} placeholders from accidental empty-string overwrite while allowing non-empty updates or explicit reset', () => {
+    const sourceYaml = [
+      'llm:',
+      '  slots:',
+      '    chat:',
+      '      provider: "anthropic"',
+      '      model: "claude-sonnet-4-5"',
+      '      baseUrl: "${ANTHROPIC_BASE_URL:-}" # keep env template',
+      'channels:',
+      '  feishu:',
+      '    enabled: false',
+      '    appSecret: "${FEISHU_APP_SECRET}"',
+      'mail:',
+      '  accounts:',
+      '    - id: "primary"',
+      '      email: "${MAIL_PRIMARY_ADDRESS:-}"',
+      '      imap:',
+      '        password: "${MAIL_PRIMARY_PASSWORD:-}"',
+      '',
+    ].join('\n');
+
+    // Empty-string leaf values in a form-save patch MUST preserve existing ${...} templates
+    const afterEmptyPatch = applyYamlDocumentPatch(sourceYaml, {
+      llm: {
+        slots: {
+          chat: {
+            model: 'claude-opus-4-6',
+            baseUrl: '',
+          },
+        },
+      },
+      channels: {
+        feishu: {
+          enabled: true,
+          appSecret: '',
+        },
+      },
+      mail: {
+        accounts: [
+          {
+            id: 'primary',
+            email: '',
+            imap: {
+              password: '',
+            },
+          },
+        ],
+      },
+    });
+
+    expect(afterEmptyPatch).toContain('model: "claude-opus-4-6"');
+    expect(afterEmptyPatch).toContain('enabled: true');
+    expect(afterEmptyPatch).toContain('baseUrl: "${ANTHROPIC_BASE_URL:-}" # keep env template');
+    expect(afterEmptyPatch).toContain('appSecret: "${FEISHU_APP_SECRET}"');
+    expect(afterEmptyPatch).toContain('${MAIL_PRIMARY_ADDRESS:-}');
+    expect(afterEmptyPatch).toContain('${MAIL_PRIMARY_PASSWORD:-}');
+
+    // Non-empty replacement updates the placeholder to the explicit literal value
+    const afterExplicitUrl = applyYamlDocumentPatch(afterEmptyPatch, {
+      llm: {
+        slots: {
+          chat: {
+            baseUrl: 'https://anthropic-proxy.example/v1',
+          },
+        },
+      },
+    });
+    expect(afterExplicitUrl).toContain('baseUrl: "https://anthropic-proxy.example/v1"');
+
+    // Plain literal string (non-placeholder) can still be cleared to ""
+    const afterClearingLiteral = applyYamlDocumentPatch(afterExplicitUrl, {
+      llm: {
+        slots: {
+          chat: {
+            baseUrl: '',
+          },
+        },
+      },
+    });
+    expect(afterClearingLiteral).toContain('baseUrl: ""');
+
+    // Explicit opt-in `overwriteEnvPlaceholdersWithEmpty: true` clears ${...} when requested
+    const afterForcedClear = applyYamlDocumentPatch(
+      sourceYaml,
+      {
+        llm: {
+          slots: {
+            chat: {
+              baseUrl: '',
+            },
+          },
+        },
+      },
+      { overwriteEnvPlaceholdersWithEmpty: true },
+    );
+    expect(afterForcedClear).not.toContain('${ANTHROPIC_BASE_URL:-}');
+    expect(afterForcedClear).toContain('baseUrl: ""');
+  });
+
+  it('supports JSON-serializable thoughtSignature and providerMessageMeta on AI contracts', () => {
+    const response: LLMGenerateResponse = {
+      slot: 'chat',
+      provider: 'google',
+      model: 'gemini-2.5-pro',
+      text: 'Checking your calendar...',
+      toolCalls: [
+        {
+          id: 'call_1',
+          name: 'calendar_list',
+          arguments: { date: '2026-12-10' },
+          thoughtSignature: 'sig_gemini_thought_base64',
+        },
+      ],
+      finishReason: 'tool_calls',
+      providerMessageMeta: {
+        api: 'google-generative-ai',
+        provider: 'google',
+        model: 'gemini-2.5-pro',
+        rawContentBlocks: [
+          { type: 'thinking', thinking: 'Need calendar events', thinkingSignature: 'sig_t1' },
+          {
+            type: 'toolCall',
+            id: 'call_1',
+            name: 'calendar_list',
+            arguments: { date: '2026-12-10' },
+            thoughtSignature: 'sig_gemini_thought_base64',
+          },
+        ],
+      },
+    };
+
+    const assistantMsg: LLMMessage = {
+      role: 'assistant',
+      content: response.text,
+      toolCalls: response.toolCalls,
+      providerMessageMeta: response.providerMessageMeta,
+    };
+
+    const roundTripped = JSON.parse(JSON.stringify(assistantMsg)) as LLMMessage;
+    expect(roundTripped.toolCalls?.[0]?.thoughtSignature).toBe('sig_gemini_thought_base64');
+    expect(roundTripped.providerMessageMeta).toEqual(response.providerMessageMeta);
   });
 });

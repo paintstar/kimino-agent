@@ -434,7 +434,14 @@ describe('@kimino/channel-feishu (FeishuChannelPlugin)', () => {
     const missingHandle = await host.registerPlugin(FeishuChannelPlugin);
     expect(missingHandle).not.toBeNull();
     expect(host.health.getHealth('channel:feishu')?.state).toBe('degraded');
+    expect(host.health.getHealth('channel-feishu')?.state).toBe('degraded');
     await missingHandle?.dispose();
+
+    const disabledHandle = await host.registerPlugin(FeishuChannelPlugin, { enabled: false });
+    expect(disabledHandle).not.toBeNull();
+    expect(host.health.getHealth('channel:feishu')?.state).toBe('stopped');
+    expect(host.health.getHealth('channel-feishu')?.state).toBe('stopped');
+    await disabledHandle?.dispose();
 
     // Case 2: Transport fails on connect -> schedules backoff timer -> unloading clears timer cleanly
     const failingTransport = new MockFeishuTransport();

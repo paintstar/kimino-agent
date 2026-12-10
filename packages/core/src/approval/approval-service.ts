@@ -4,6 +4,7 @@ import type {
   ApprovalActionType,
   ApprovalDecision,
   ApprovalNumericCode,
+  ApprovalPersistenceAdapter,
   ApprovalPromptOption,
   ApprovalServiceContract,
   ApprovalTicket,
@@ -13,6 +14,26 @@ import type {
 } from '../contracts/approval.js';
 import type { ChannelId, JsonObject } from '../contracts/common.js';
 import { KIMINO_SERVICES } from '../contracts/cordis.js';
+
+/**
+ * Trusted local control-plane principals (`kimino` CLI & localhost `WebUI` console)
+ * authorized to resolve tickets across channels even when `ticket.boundSenderId` was
+ * initiated from an external IM sender.
+ */
+export const TRUSTED_LOCAL_APPROVAL_PRINCIPALS: ReadonlySet<string> = new Set([
+  'cli-local',
+  'webui-local',
+]);
+
+export function isTrustedLocalApprovalPrincipal(
+  channel: ChannelId,
+  senderId: string,
+): boolean {
+  return (
+    (channel === 'cli' || channel === 'webui') &&
+    TRUSTED_LOCAL_APPROVAL_PRINCIPALS.has(senderId)
+  );
+}
 
 export type ApprovalErrorCode =
   | 'TICKET_NOT_FOUND'
@@ -63,9 +84,13 @@ function cloneTicket<TPayload extends JsonObject>(
   return structuredClone(ticket);
 }
 
+const DEFAULT_EXPIRED_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+
 export interface ApprovalServiceOptions {
   defaultTtlSeconds?: number;
   cleanupIntervalMs?: number;
+  expiredRetentionMs?: number;
+  persistenceAdapter?: ApprovalPersistenceAdapter;
   now?: () => Date;
 }
 
@@ -80,7 +105,9 @@ export class ApprovalService extends Service implements ApprovalServiceContract 
   private readonly creationOrder: string[] = [];
   private readonly defaultTtlSeconds: number;
   private readonly cleanupIntervalMs: number;
+  private readonly expiredRetentionMs: number;
   private readonly nowFn: () => Date;
+  private persistenceAdapter: ApprovalPersistenceAdapter | undefined;
 
   constructor(ctx: Context, options: ApprovalServiceOptions = {}) {
     super(ctx, KIMINO_SERVICES.APPROVAL);
@@ -89,7 +116,12 @@ export class ApprovalService extends Service implements ApprovalServiceContract 
       options.defaultTtlSeconds ?? cfg?.approval.defaultTtlSeconds ?? 1800;
     this.cleanupIntervalMs =
       options.cleanupIntervalMs ?? (cfg?.approval.cleanupIntervalSeconds ?? 60) * 1000;
+    this.expiredRetentionMs = options.expiredRetentionMs ?? DEFAULT_EXPIRED_RETENTION_MS;
     this.nowFn = options.now ?? (() => new Date());
+
+    if (options.persistenceAdapter) {
+      this.attachPersistence(options.persistenceAdapter);
+    }
 
     ctx.effect(() => {
       const timer = setInterval(() => {
@@ -98,10 +130,70 @@ export class ApprovalService extends Service implements ApprovalServiceContract 
 
       return () => {
         clearInterval(timer);
+        this.persistenceAdapter = undefined;
         this.tickets.clear();
         this.creationOrder.length = 0;
       };
     }, 'kimino.approval:expiration-sweeper');
+  }
+
+  attachPersistence(adapter: ApprovalPersistenceAdapter): () => void {
+    this.persistenceAdapter = adapter;
+    const nowMs = this.nowFn().getTime();
+
+    const preExistingOrder = [...this.creationOrder];
+    const preExistingTickets = new Map(this.tickets);
+    this.tickets.clear();
+    this.creationOrder.length = 0;
+
+    const loaded = adapter.loadAll();
+    const sorted = loaded
+      .map((record, index) => ({ record, index }))
+      .sort((a, b) => {
+        const diff = Date.parse(a.record.createdAt) - Date.parse(b.record.createdAt);
+        return Number.isFinite(diff) && diff !== 0 ? diff : a.index - b.index;
+      })
+      .map((entry) => entry.record);
+
+    for (const rawRecord of sorted) {
+      if (preExistingTickets.has(rawRecord.token)) {
+        continue;
+      }
+      const record = cloneTicket(rawRecord);
+      const expiresAtMs = Date.parse(record.expiresAt);
+      const isExpiredByClock = !Number.isFinite(expiresAtMs) || expiresAtMs <= nowMs;
+
+      if (record.status === 'expired' || isExpiredByClock) {
+        if (record.status === 'pending' || record.status === 'approved') {
+          record.status = 'expired';
+          adapter.upsert(cloneTicket(record));
+        }
+        continue;
+      }
+
+      this.tickets.set(record.token, record);
+      this.creationOrder.push(record.token);
+    }
+
+    for (const token of preExistingOrder) {
+      const existing = preExistingTickets.get(token);
+      if (!existing) {
+        continue;
+      }
+      this.tickets.set(token, existing);
+      this.creationOrder.push(token);
+      adapter.upsert(cloneTicket(existing));
+    }
+
+    if (this.expiredRetentionMs > 0) {
+      adapter.deleteExpired?.(new Date(nowMs - this.expiredRetentionMs).toISOString());
+    }
+
+    return () => {
+      if (this.persistenceAdapter === adapter) {
+        this.persistenceAdapter = undefined;
+      }
+    };
   }
 
   createTicket<TPayload extends JsonObject = JsonObject>(
@@ -135,6 +227,7 @@ export class ApprovalService extends Service implements ApprovalServiceContract 
 
     this.tickets.set(token, ticket as ApprovalTicket);
     this.creationOrder.push(token);
+    this.persistTicket(ticket as ApprovalTicket);
 
     const snapshot = cloneTicket(ticket);
     this.ctx.emit('kimino/approval-created', snapshot as ApprovalTicket);
@@ -213,7 +306,11 @@ export class ApprovalService extends Service implements ApprovalServiceContract 
       );
     }
 
-    if (ticket.boundSenderId && ticket.boundSenderId !== input.senderId) {
+    if (
+      ticket.boundSenderId &&
+      ticket.boundSenderId !== input.senderId &&
+      !isTrustedLocalApprovalPrincipal(input.channel, input.senderId)
+    ) {
       throw new ApprovalRequiredError(
         'UNAUTHORIZED_SENDER',
         `Sender "${input.senderId}" is not authorized to resolve ticket bound to "${ticket.boundSenderId}"`,
@@ -351,6 +448,7 @@ export class ApprovalService extends Service implements ApprovalServiceContract 
 
     ticket.status = 'consumed';
     ticket.consumedAt = this.nowFn().toISOString();
+    this.persistTicket(ticket);
 
     const snapshot = cloneTicket(ticket as ApprovalTicket<TPayload>);
     this.ctx.emit('kimino/approval-consumed', snapshot as ApprovalTicket);
@@ -367,8 +465,15 @@ export class ApprovalService extends Service implements ApprovalServiceContract 
         Date.parse(ticket.expiresAt) <= nowMs
       ) {
         ticket.status = 'expired';
+        this.persistTicket(ticket);
         expiredCount += 1;
       }
+    }
+
+    if (expiredCount > 0 && this.expiredRetentionMs > 0) {
+      this.persistenceAdapter?.deleteExpired?.(
+        new Date(nowMs - this.expiredRetentionMs).toISOString(),
+      );
     }
 
     return expiredCount;
@@ -391,6 +496,7 @@ export class ApprovalService extends Service implements ApprovalServiceContract 
       Date.parse(ticket.expiresAt) <= this.nowFn().getTime()
     ) {
       ticket.status = 'expired';
+      this.persistTicket(ticket);
     }
   }
 
@@ -398,8 +504,10 @@ export class ApprovalService extends Service implements ApprovalServiceContract 
     channel: ChannelId,
     senderId: string,
   ): ApprovalTicket | undefined {
+    const isTrustedLocal = isTrustedLocalApprovalPrincipal(channel, senderId);
     let channelOnlyFallback: ApprovalTicket | undefined;
     let globalFallback: ApprovalTicket | undefined;
+    let trustedLocalCrossChannelFallback: ApprovalTicket | undefined;
 
     for (let i = this.creationOrder.length - 1; i >= 0; i -= 1) {
       const token = this.creationOrder[i];
@@ -409,8 +517,8 @@ export class ApprovalService extends Service implements ApprovalServiceContract 
         continue;
       }
 
-      // Never allow another sender to hijack a sender-bound ticket
-      if (ticket.boundSenderId && ticket.boundSenderId !== senderId) {
+      // Never allow another external sender to hijack a sender-bound ticket
+      if (ticket.boundSenderId && ticket.boundSenderId !== senderId && !isTrustedLocal) {
         continue;
       }
 
@@ -425,9 +533,13 @@ export class ApprovalService extends Service implements ApprovalServiceContract 
       if (!globalFallback && !ticket.boundChannel) {
         globalFallback = ticket;
       }
+
+      if (isTrustedLocal && !trustedLocalCrossChannelFallback) {
+        trustedLocalCrossChannelFallback = ticket;
+      }
     }
 
-    return channelOnlyFallback ?? globalFallback;
+    return channelOnlyFallback ?? globalFallback ?? trustedLocalCrossChannelFallback;
   }
 
   private applyResolution(
@@ -449,8 +561,13 @@ export class ApprovalService extends Service implements ApprovalServiceContract 
       ticket.resolutionNote = resolution.note;
     }
 
+    this.persistTicket(ticket);
     const snapshot = cloneTicket(ticket);
     this.ctx.emit('kimino/approval-resolved', snapshot);
     return snapshot;
+  }
+
+  private persistTicket(ticket: ApprovalTicket): void {
+    this.persistenceAdapter?.upsert(cloneTicket(ticket));
   }
 }

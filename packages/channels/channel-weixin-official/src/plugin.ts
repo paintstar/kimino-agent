@@ -142,18 +142,15 @@ function isNumericApprovalReply(text: string): text is ApprovalNumericCode {
 }
 
 function syncPluginHealthAlias(
-  ctx: Context,
+  _ctx: Context,
   isDisposed: () => boolean,
   update: (pluginId: string) => void,
 ): void {
+  if (isDisposed()) {
+    return;
+  }
   update('channel:weixin-official');
-  void Promise.resolve()
-    .then(() => Promise.resolve())
-    .then(() => {
-      if (!isDisposed()) {
-        update(name);
-      }
-    });
+  update(name);
 }
 
 function abortableDelay(delayMs: number, signal: AbortSignal): Promise<void> {
@@ -411,6 +408,10 @@ export class WeixinOfficialChannelAdapter implements ChannelAdapter {
     const sessionOwner = this.loginController.getSession()?.ownerUserId;
     if (sessionOwner && sessionOwner === senderId) {
       return true;
+    }
+    const channels = this.ctx.get(KIMINO_SERVICES.CHANNELS);
+    if (channels) {
+      return channels.listAllowedSenders(this.channelId).includes(senderId);
     }
     const cfg = this.ctx.get(KIMINO_SERVICES.CONFIG)?.get();
     return cfg?.channels.weixinOfficial.allowedSenderIds.includes(senderId) ?? false;
@@ -827,11 +828,13 @@ export async function apply(
         });
         await abortableDelay(record.backoffMs, signal);
         if (!disposed && !signal.aborted) {
-          health.reportReconnecting(
-            'channel:weixin-official',
-            'Retrying Weixin Official long-poll',
-            options.backoffOptions,
-          );
+          syncPluginHealthAlias(ctx, () => disposed, (id) => {
+            health.reportReconnecting(
+              id,
+              'Retrying Weixin Official long-poll',
+              options.backoffOptions,
+            );
+          });
         }
       }
     }

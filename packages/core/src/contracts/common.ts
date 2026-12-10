@@ -106,6 +106,15 @@ export interface PluginHealthService {
   subscribe(listener: (record: PluginHealthRecord) => void): () => void;
 }
 
+export interface ApplyYamlDocumentPatchOptions {
+  /**
+   * When `false` (default), an empty string `""` in `patch` will preserve an existing
+   * `${ENV_VAR}` placeholder scalar instead of wiping it to `""`.
+   * Set to `true` to explicitly overwrite `${ENV_VAR}` templates with `""`.
+   */
+  overwriteEnvPlaceholdersWithEmpty?: boolean;
+}
+
 /**
  * `kimino.config` — Validated runtime configuration accessor & lossless YAML hot-reload service.
  */
@@ -115,5 +124,8 @@ export interface KiminoConfigService {
   getConfigPath(): string | undefined;
   getEnvPath(): string | undefined;
   reload(overrideEnv?: Record<string, string | undefined>): KiminoConfig;
-  updateYamlPatch(patch: Record<string, unknown>): KiminoConfig;
+  updateYamlPatch(
+    patch: Record<string, unknown>,
+    options?: ApplyYamlDocumentPatchOptions,
+  ): KiminoConfig;
 }

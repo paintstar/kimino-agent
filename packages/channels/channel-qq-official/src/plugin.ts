@@ -143,18 +143,15 @@ function isNumericApprovalCode(text: string): text is ApprovalNumericCode {
 }
 
 function syncPluginHealthAlias(
-  ctx: Context,
+  _ctx: Context,
   isDisposed: () => boolean,
   update: (pluginId: string) => void,
 ): void {
+  if (isDisposed()) {
+    return;
+  }
   update('channel:qq-official');
-  void Promise.resolve()
-    .then(() => Promise.resolve())
-    .then(() => {
-      if (!isDisposed()) {
-        update(name);
-      }
-    });
+  update(name);
 }
 
 export class QqOfficialChannelAdapter implements ChannelAdapter {
@@ -218,6 +215,10 @@ export class QqOfficialChannelAdapter implements ChannelAdapter {
   }
 
   isSenderAllowed(senderId: string): boolean {
+    const channels = this.ctx.get(KIMINO_SERVICES.CHANNELS);
+    if (channels) {
+      return channels.listAllowedSenders(this.channelId).includes(senderId);
+    }
     const cfg = this.ctx.get(KIMINO_SERVICES.CONFIG)?.get();
     return cfg?.channels.qqOfficial.allowedSenderIds.includes(senderId) ?? false;
   }
@@ -499,11 +500,13 @@ export async function apply(
       if (disposed) {
         return;
       }
-      health.reportReconnecting(
-        'channel:qq-official',
-        'Reconnecting QQ Official WebSocket Gateway',
-        options.backoffOptions,
-      );
+      syncPluginHealthAlias(ctx, () => disposed, (id) => {
+        health.reportReconnecting(
+          id,
+          'Reconnecting QQ Official WebSocket Gateway',
+          options.backoffOptions,
+        );
+      });
       void connectGateway();
     }, record.backoffMs);
   };

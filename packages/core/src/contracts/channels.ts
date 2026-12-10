@@ -96,6 +96,12 @@ export interface ChannelRegistryService {
   send(message: OutboundChannelMessage): Promise<OutboundSendResult>;
   isSenderAllowed(channel: ChannelId, senderId: string): boolean;
   allowSender(channel: ChannelId, senderId: string): void;
+  revokeSender(channel: ChannelId, senderId: string): boolean;
+  replaceAllowlist(channel: ChannelId, senderIds: Iterable<string>): void;
+  listAllowedSenders(channel: ChannelId): string[];
+  setExtraAllowlistProvider?(
+    provider: ((channel: ChannelId) => Iterable<string>) | undefined,
+  ): void;
   issuePairingChallenge(channel: ChannelId, senderId: string, ttlSeconds?: number): PairingChallenge;
   approvePairingCode(channel: ChannelId, code: string): { senderId: string } | undefined;
 }

@@ -13,7 +13,10 @@ import type { ApprovalServiceContract } from '../contracts/approval.js';
 import type { ChannelRegistryService } from '../contracts/channels.js';
 import type { PluginHealthService } from '../contracts/common.js';
 import { KIMINO_SERVICES } from '../contracts/cordis.js';
-import { DefaultChannelRegistryService } from './channel-registry.js';
+import {
+  DefaultChannelRegistryService,
+  type DefaultChannelRegistryOptions,
+} from './channel-registry.js';
 import {
   PluginHealthServiceImpl,
   type PluginHealthServiceOptions,
@@ -24,6 +27,7 @@ export interface KiminoHostOptions {
   configOptions?: LoadKiminoConfigOptions;
   approvalOptions?: ApprovalServiceOptions;
   healthOptions?: PluginHealthServiceOptions;
+  channelRegistryOptions?: DefaultChannelRegistryOptions;
   /** Install default `kimino.channels` registry service during `start()` (default: `true`). */
   enableDefaultChannelRegistry?: boolean;
 }
@@ -124,7 +128,10 @@ export class KiminoHost {
     await approvalFiber;
 
     if (this.options.enableDefaultChannelRegistry !== false) {
-      const channelFiber = this.ctx.use(DefaultChannelRegistryService);
+      const channelFiber = this.ctx.use(
+        DefaultChannelRegistryService,
+        this.options.channelRegistryOptions ?? {},
+      );
       this.coreFibers.push(channelFiber);
       await channelFiber;
     }
@@ -158,21 +165,38 @@ export class KiminoHost {
       this.pluginFibers.delete(inferredName);
     }
 
+    const healthSvc = this.ctx.get(KIMINO_SERVICES.HEALTH);
+    let selfReportedHealth = false;
+    const unsubscribeHealthProbe = healthSvc?.subscribe((record) => {
+      if (record.pluginId === inferredName) {
+        selfReportedHealth = true;
+      }
+    });
+
     const fiber = this.ctx.registry.use(component, config);
     this.pluginFibers.set(inferredName, fiber as Fiber<unknown>);
 
     try {
-      await fiber;
+      try {
+        await fiber;
+      } finally {
+        unsubscribeHealthProbe?.();
+      }
       if (fiber.isReady) {
-        this.ctx.get(KIMINO_SERVICES.HEALTH)?.reportHealthy(inferredName);
+        if (!selfReportedHealth) {
+          healthSvc?.reportHealthy(inferredName);
+        }
       } else if ((fiber.state as FiberState | number) === 0) {
-        this.ctx
-          .get(KIMINO_SERVICES.HEALTH)
-          ?.reportReconnecting(inferredName, 'Waiting for injected service dependencies');
+        if (!selfReportedHealth) {
+          healthSvc?.reportReconnecting(
+            inferredName,
+            'Waiting for injected service dependencies',
+          );
+        }
       }
     } catch (error) {
       this.pluginFibers.delete(inferredName);
-      this.ctx.get(KIMINO_SERVICES.HEALTH)?.reportDegraded(inferredName, error);
+      healthSvc?.reportDegraded(inferredName, error);
       await fiber.dispose().catch(() => undefined);
       if (!isolateErrors) {
         throw error;

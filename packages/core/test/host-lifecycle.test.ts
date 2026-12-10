@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   KIMINO_SERVICES,
@@ -224,5 +227,179 @@ describe('KiminoHost & Cordis Plugin Lifecycle', () => {
     expect(host.channels.getAdapter('feishu')).toBeUndefined();
 
     await host.stop();
+  });
+
+  it('preserves stopped and degraded health states reported inside plugin apply() without overwriting them to healthy after await fiber', async () => {
+    const host = new KiminoHost({
+      configOptions: { configObject: {}, env: {} },
+    });
+    await host.start();
+
+    const disabledPlugin = defineComponent({
+      name: 'disabled-channel-plugin',
+      apply(ctx: Context) {
+        ctx
+          .get(KIMINO_SERVICES.HEALTH)
+          ?.reportStopped('disabled-channel-plugin', 'Channel disabled in config');
+      },
+    });
+
+    const unauthenticatedAsyncPlugin = defineComponent({
+      name: 'unpaired-weixin-plugin',
+      async apply(ctx: Context) {
+        await Promise.resolve();
+        ctx
+          .get(KIMINO_SERVICES.HEALTH)
+          ?.reportDegraded('unpaired-weixin-plugin', new Error('Weixin QR session missing'));
+      },
+    });
+
+    const implicitHealthyPlugin = defineComponent({
+      name: 'implicit-healthy-plugin',
+      apply() {
+        // Does not call kimino.health directly; KiminoHost should default to healthy
+      },
+    });
+
+    const disabledHandle = await host.registerPlugin(disabledPlugin);
+    const degradedHandle = await host.registerPlugin(unauthenticatedAsyncPlugin);
+    const healthyHandle = await host.registerPlugin(implicitHealthyPlugin);
+
+    // Flush extra microtasks to verify no delayed overwrite occurs
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(disabledHandle).not.toBeNull();
+    expect(host.health.getHealth('disabled-channel-plugin')).toMatchObject({
+      pluginId: 'disabled-channel-plugin',
+      state: 'stopped',
+      message: 'Channel disabled in config',
+    });
+
+    expect(degradedHandle).not.toBeNull();
+    expect(host.health.getHealth('unpaired-weixin-plugin')).toMatchObject({
+      pluginId: 'unpaired-weixin-plugin',
+      state: 'degraded',
+      lastError: 'Weixin QR session missing',
+    });
+
+    expect(healthyHandle).not.toBeNull();
+    expect(host.health.getHealth('implicit-healthy-plugin')?.state).toBe('healthy');
+
+    // Unloading and re-registering an implicit-healthy plugin transitions stopped -> healthy cleanly
+    await healthyHandle?.dispose();
+    expect(host.health.getHealth('implicit-healthy-plugin')?.state).toBe('stopped');
+
+    const reloadedHandle = await host.registerPlugin(implicitHealthyPlugin);
+    expect(reloadedHandle).not.toBeNull();
+    expect(host.health.getHealth('implicit-healthy-plugin')?.state).toBe('healthy');
+
+    await host.stop();
+  });
+
+  it('synchronizes allowlist removals immediately on kimino/config-reloaded and supports revokeSender / replaceAllowlist / extraAllowlistProvider', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kimino-allowlist-revoke-'));
+    try {
+      const cfgFile = path.join(tmpDir, 'config.yaml');
+      fs.writeFileSync(
+        cfgFile,
+        [
+          'channels:',
+          '  feishu:',
+          '    enabled: true',
+          '    allowedSenderIds:',
+          '      - "ou_keep"',
+          '      - "ou_remove_me"',
+          '  telegram:',
+          '    enabled: true',
+          '    allowedSenderIds:',
+          '      - "tg_old_1"',
+          '      - "tg_old_2"',
+          '  weixinOfficial:',
+          '    enabled: true',
+          '    allowedSenderIds:',
+          '      - "wx_remove_me"',
+          '  qqOfficial:',
+          '    enabled: true',
+          '    allowedSenderIds:',
+          '      - "qq_remove_me"',
+          '',
+        ].join('\n'),
+        'utf8',
+      );
+
+      const extraPaired = new Map<string, Set<string>>([
+        ['feishu', new Set(['ou_cli_paired'])],
+      ]);
+
+      const host = new KiminoHost({
+        configOptions: {
+          configPath: cfgFile,
+          homeDir: tmpDir,
+          env: {},
+        },
+        channelRegistryOptions: {
+          extraAllowlistProvider: (channel) => extraPaired.get(channel) ?? [],
+        },
+      });
+      await host.start();
+
+      expect(host.channels.listAllowedSenders('feishu')).toEqual([
+        'ou_keep',
+        'ou_remove_me',
+        'ou_cli_paired',
+      ]);
+      expect(host.channels.isSenderAllowed('feishu', 'ou_remove_me')).toBe(true);
+      expect(host.channels.isSenderAllowed('feishu', 'ou_cli_paired')).toBe(true);
+      expect(host.channels.isSenderAllowed('telegram', 'tg_old_1')).toBe(true);
+      expect(host.channels.isSenderAllowed('weixin-official', 'wx_remove_me')).toBe(true);
+      expect(host.channels.isSenderAllowed('qq-official', 'qq_remove_me')).toBe(true);
+
+      // Direct runtime revocation via revokeSender & replaceAllowlist
+      expect(host.channels.revokeSender('telegram', 'tg_old_2')).toBe(true);
+      expect(host.channels.revokeSender('telegram', 'tg_old_2')).toBe(false);
+      expect(host.channels.isSenderAllowed('telegram', 'tg_old_2')).toBe(false);
+
+      host.channels.replaceAllowlist('telegram', ['tg_fresh']);
+      expect(host.channels.isSenderAllowed('telegram', 'tg_old_1')).toBe(false);
+      expect(host.channels.isSenderAllowed('telegram', 'tg_fresh')).toBe(true);
+
+      // Removing senderIds in config.yaml and patching/reloading immediately revokes them
+      const configSvc = host.ctx.get(KIMINO_SERVICES.CONFIG)!;
+      configSvc.updateYamlPatch({
+        channels: {
+          feishu: {
+            allowedSenderIds: ['ou_keep'],
+          },
+          telegram: {
+            allowedSenderIds: [],
+          },
+          weixinOfficial: {
+            allowedSenderIds: [],
+          },
+          qqOfficial: {
+            allowedSenderIds: [],
+          },
+        },
+      });
+
+      expect(host.channels.isSenderAllowed('feishu', 'ou_keep')).toBe(true);
+      expect(host.channels.isSenderAllowed('feishu', 'ou_remove_me')).toBe(false);
+      expect(host.channels.isSenderAllowed('feishu', 'ou_cli_paired')).toBe(true);
+      expect(host.channels.isSenderAllowed('telegram', 'tg_old_1')).toBe(false);
+      expect(host.channels.isSenderAllowed('telegram', 'tg_fresh')).toBe(false);
+      expect(host.channels.isSenderAllowed('weixin-official', 'wx_remove_me')).toBe(false);
+      expect(host.channels.isSenderAllowed('qq-official', 'qq_remove_me')).toBe(false);
+
+      // Removing from extraPaired and reloading revokes extra entry as well
+      extraPaired.get('feishu')?.delete('ou_cli_paired');
+      configSvc.reload();
+      expect(host.channels.isSenderAllowed('feishu', 'ou_cli_paired')).toBe(false);
+      expect(host.channels.listAllowedSenders('feishu')).toEqual(['ou_keep']);
+
+      await host.stop();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

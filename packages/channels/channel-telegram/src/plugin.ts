@@ -98,18 +98,15 @@ function resolveStickerFilePath(ctx: Context, emotion?: SoulEmotionTag): string 
 }
 
 function syncPluginHealthAlias(
-  ctx: Context,
+  _ctx: Context,
   isDisposed: () => boolean,
   update: (pluginId: string) => void,
 ): void {
+  if (isDisposed()) {
+    return;
+  }
   update('channel:telegram');
-  void Promise.resolve()
-    .then(() => Promise.resolve())
-    .then(() => {
-      if (!isDisposed()) {
-        update(name);
-      }
-    });
+  update(name);
 }
 
 function formatResolvedTelegramApprovalText(
@@ -156,6 +153,10 @@ export class TelegramChannelAdapter implements ChannelAdapter {
   }
 
   isSenderAllowed(senderId: string): boolean {
+    const channels = this.ctx.get(KIMINO_SERVICES.CHANNELS);
+    if (channels) {
+      return channels.listAllowedSenders(this.channelId).includes(senderId);
+    }
     const cfg = this.ctx.get(KIMINO_SERVICES.CONFIG)?.get();
     return cfg?.channels.telegram.allowedSenderIds.includes(senderId) ?? false;
   }
@@ -479,11 +480,13 @@ export async function apply(
       if (disposed) {
         return;
       }
-      health.reportReconnecting(
-        'channel:telegram',
-        'Retrying Telegram long polling',
-        options.backoffOptions,
-      );
+      syncPluginHealthAlias(ctx, () => disposed, (id) => {
+        health.reportReconnecting(
+          id,
+          'Retrying Telegram long polling',
+          options.backoffOptions,
+        );
+      });
       void startTransport();
     }, record.backoffMs);
   };

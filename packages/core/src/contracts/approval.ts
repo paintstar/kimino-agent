@@ -84,6 +84,31 @@ export interface ResolveApprovalByNumericReplyInput {
   note?: string;
 }
 
+export interface ApprovalTicketPersistenceRecord {
+  token: string;
+  actionType: ApprovalActionType;
+  summary: string;
+  payload: JsonObject;
+  options: ApprovalPromptOption[];
+  status: ApprovalTicketStatus;
+  boundChannel?: ChannelId;
+  boundSenderId?: string;
+  createdAt: string;
+  expiresAt: string;
+  resolvedAt?: string;
+  resolvedByChannel?: ChannelId;
+  resolvedBySenderId?: string;
+  selectedOptionKey?: string;
+  resolutionNote?: string;
+  consumedAt?: string;
+}
+
+export interface ApprovalPersistenceAdapter {
+  loadAll(): ApprovalTicketPersistenceRecord[];
+  upsert(record: ApprovalTicketPersistenceRecord): void;
+  deleteExpired?(beforeIso: string): void;
+}
+
 /**
  * `kimino.approval` — Cryptographically random one-time `ApprovalTicket` creation,
  * button callback & numeric reply (`1 / 2 / 3`) resolution, and physical consumption check.
@@ -111,4 +136,5 @@ export interface ApprovalServiceContract {
   ): ApprovalTicket<TPayload>;
   expireStaleTickets(now?: Date): number;
   formatPlainTextPrompt(ticket: ApprovalTicket): string;
+  attachPersistence(adapter: ApprovalPersistenceAdapter): () => void;
 }

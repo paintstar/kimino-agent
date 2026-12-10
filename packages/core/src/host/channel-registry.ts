@@ -14,6 +14,12 @@ interface StoredPairingChallenge extends PairingChallenge {
   expiresAtMs: number;
 }
 
+export type ExtraAllowlistProvider = (channel: ChannelId) => Iterable<string>;
+
+export interface DefaultChannelRegistryOptions {
+  extraAllowlistProvider?: ExtraAllowlistProvider;
+}
+
 /**
  * Default Cordis `Service` implementing `kimino.channels` — manages channel adapter
  * registration, sender allowlisting, and cryptographic 6-digit pairing challenges.
@@ -25,17 +31,20 @@ export class DefaultChannelRegistryService
   private readonly adapters = new Map<ChannelId, ChannelAdapter>();
   private readonly allowlists = new Map<ChannelId, Set<string>>();
   private readonly pairingChallenges = new Map<string, StoredPairingChallenge>();
+  private extraAllowlistProvider: ExtraAllowlistProvider | undefined;
 
-  constructor(ctx: Context) {
+  constructor(ctx: Context, options: DefaultChannelRegistryOptions = {}) {
     super(ctx, KIMINO_SERVICES.CHANNELS);
-    this.seedAllowlistsFromConfig();
+    this.extraAllowlistProvider = options.extraAllowlistProvider;
+    this.syncAllowlistsFromConfig();
 
     ctx.effect(() => {
       const disposeConfigListener = ctx.on('kimino/config-reloaded', () => {
-        this.seedAllowlistsFromConfig();
+        this.syncAllowlistsFromConfig();
       });
       return () => {
         disposeConfigListener();
+        this.extraAllowlistProvider = undefined;
         this.adapters.clear();
         this.allowlists.clear();
         this.pairingChallenges.clear();
@@ -84,20 +93,50 @@ export class DefaultChannelRegistryService
     if (channel === 'cli' || channel === 'webui') {
       return true;
     }
+    if (this.allowlists.get(channel)?.has(senderId)) {
+      return true;
+    }
     const adapter = this.adapters.get(channel);
     if (adapter?.isSenderAllowed?.(senderId)) {
       return true;
     }
-    return this.allowlists.get(channel)?.has(senderId) ?? false;
+    return false;
   }
 
   allowSender(channel: ChannelId, senderId: string): void {
+    if (!senderId) {
+      return;
+    }
     let set = this.allowlists.get(channel);
     if (!set) {
       set = new Set<string>();
       this.allowlists.set(channel, set);
     }
     set.add(senderId);
+  }
+
+  revokeSender(channel: ChannelId, senderId: string): boolean {
+    return this.allowlists.get(channel)?.delete(senderId) ?? false;
+  }
+
+  replaceAllowlist(channel: ChannelId, senderIds: Iterable<string>): void {
+    const next = new Set<string>();
+    for (const id of senderIds) {
+      if (typeof id === 'string' && id.length > 0) {
+        next.add(id);
+      }
+    }
+    this.allowlists.set(channel, next);
+  }
+
+  listAllowedSenders(channel: ChannelId): string[] {
+    const set = this.allowlists.get(channel);
+    return set ? Array.from(set) : [];
+  }
+
+  setExtraAllowlistProvider(provider: ExtraAllowlistProvider | undefined): void {
+    this.extraAllowlistProvider = provider;
+    this.syncAllowlistsFromConfig();
   }
 
   issuePairingChallenge(
@@ -136,22 +175,24 @@ export class DefaultChannelRegistryService
     return { senderId: challenge.senderId };
   }
 
-  private seedAllowlistsFromConfig(): void {
+  private syncAllowlistsFromConfig(): void {
     const cfg = this.ctx.get(KIMINO_SERVICES.CONFIG)?.get();
     if (!cfg) {
       return;
     }
-    for (const id of cfg.channels.feishu.allowedSenderIds) {
-      this.allowSender('feishu', id);
-    }
-    for (const id of cfg.channels.telegram.allowedSenderIds) {
-      this.allowSender('telegram', id);
-    }
-    for (const id of cfg.channels.weixinOfficial.allowedSenderIds) {
-      this.allowSender('weixin-official', id);
-    }
-    for (const id of cfg.channels.qqOfficial.allowedSenderIds) {
-      this.allowSender('qq-official', id);
+    const channelEntries: ReadonlyArray<readonly [ChannelId, readonly string[]]> = [
+      ['feishu', cfg.channels.feishu.allowedSenderIds],
+      ['telegram', cfg.channels.telegram.allowedSenderIds],
+      ['weixin-official', cfg.channels.weixinOfficial.allowedSenderIds],
+      ['qq-official', cfg.channels.qqOfficial.allowedSenderIds],
+    ];
+    for (const [channel, configSenderIds] of channelEntries) {
+      const extra = this.extraAllowlistProvider?.(channel);
+      if (extra) {
+        this.replaceAllowlist(channel, [...configSenderIds, ...extra]);
+      } else {
+        this.replaceAllowlist(channel, configSenderIds);
+      }
     }
   }
 

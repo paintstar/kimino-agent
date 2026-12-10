@@ -3,8 +3,18 @@ import os from 'node:os';
 import path from 'node:path';
 import { Context, Service } from 'cordis';
 import dotenv from 'dotenv';
-import { isMap, isScalar, parse as parseYaml, parseDocument, type Document } from 'yaml';
-import type { KiminoConfigService } from '../contracts/common.js';
+import {
+  isMap,
+  isScalar,
+  isSeq,
+  parse as parseYaml,
+  parseDocument,
+  type Document,
+} from 'yaml';
+import type {
+  ApplyYamlDocumentPatchOptions,
+  KiminoConfigService,
+} from '../contracts/common.js';
 import { KIMINO_SERVICES } from '../contracts/cordis.js';
 import {
   KiminoConfigSchema,
@@ -13,6 +23,11 @@ import {
 } from './schema.js';
 
 const ENV_PLACEHOLDER_PATTERN = /\$\{([A-Za-z_][A-Za-z0-9_]*)(?:(:-|-)(.*?))?\}/g;
+const ENV_PLACEHOLDER_DETECT_PATTERN = /\$\{[A-Za-z_][A-Za-z0-9_]*(?:(?::-|-).*?)?\}/;
+
+function containsEnvPlaceholder(value: string): boolean {
+  return ENV_PLACEHOLDER_DETECT_PATTERN.test(value);
+}
 
 /**
  * Expands leading `~` or `~/...` against `homeDir` (defaults to `os.homedir()`).
@@ -234,11 +249,54 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+function preserveEnvPlaceholdersInStructuredValue(
+  existingVal: unknown,
+  nextVal: unknown,
+): unknown {
+  if (
+    nextVal === '' &&
+    typeof existingVal === 'string' &&
+    containsEnvPlaceholder(existingVal)
+  ) {
+    return existingVal;
+  }
+  if (isPlainObject(nextVal) && isPlainObject(existingVal)) {
+    const merged: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(nextVal)) {
+      merged[k] = preserveEnvPlaceholdersInStructuredValue(existingVal[k], v);
+    }
+    return merged;
+  }
+  if (
+    Array.isArray(nextVal) &&
+    Array.isArray(existingVal) &&
+    nextVal.some((item) => isPlainObject(item))
+  ) {
+    return nextVal.map((item, idx) => {
+      if (!isPlainObject(item)) {
+        return item;
+      }
+      const itemId = typeof item.id === 'string' && item.id.length > 0 ? item.id : undefined;
+      const matchedExisting =
+        itemId !== undefined
+          ? existingVal.find(
+              (candidate) => isPlainObject(candidate) && candidate.id === itemId,
+            )
+          : existingVal[idx];
+      return preserveEnvPlaceholdersInStructuredValue(matchedExisting, item);
+    });
+  }
+  return nextVal;
+}
+
 function applyYamlPatchNode(
   doc: Document,
   pathSegments: readonly string[],
   patchObj: Record<string, unknown>,
+  options?: ApplyYamlDocumentPatchOptions,
 ): void {
+  const overwriteEmpty = options?.overwriteEnvPlaceholdersWithEmpty === true;
+
   for (const [key, value] of Object.entries(patchObj)) {
     if (value === undefined) {
       continue;
@@ -254,19 +312,42 @@ function applyYamlPatchNode(
         if (existingNode !== undefined && existingNode !== null && !isMap(existingNode)) {
           doc.setIn(nextPath, {});
         }
-        applyYamlPatchNode(doc, nextPath, value);
+        applyYamlPatchNode(doc, nextPath, value, options);
       }
     } else {
       const existingNode = doc.getIn(nextPath, true);
       if (
+        !overwriteEmpty &&
+        value === '' &&
         isScalar(existingNode) &&
-        !Array.isArray(value) &&
-        value !== null &&
-        typeof existingNode.value === typeof value
+        typeof existingNode.value === 'string' &&
+        containsEnvPlaceholder(existingNode.value)
       ) {
-        existingNode.value = value;
+        continue;
+      }
+
+      let effectiveValue: unknown = value;
+      if (
+        !overwriteEmpty &&
+        Array.isArray(value) &&
+        isSeq(existingNode) &&
+        value.some((item) => isPlainObject(item))
+      ) {
+        effectiveValue = preserveEnvPlaceholdersInStructuredValue(
+          existingNode.toJSON(),
+          value,
+        );
+      }
+
+      if (
+        isScalar(existingNode) &&
+        !Array.isArray(effectiveValue) &&
+        effectiveValue !== null &&
+        typeof existingNode.value === typeof effectiveValue
+      ) {
+        existingNode.value = effectiveValue;
       } else {
-        doc.setIn(nextPath, value);
+        doc.setIn(nextPath, effectiveValue);
       }
     }
   }
@@ -274,11 +355,14 @@ function applyYamlPatchNode(
 
 /**
  * Applies a deep partial object patch onto a YAML string via `yaml.parseDocument`,
- * preserving existing comments, blank lines, and unmodified `${ENV_VAR}` placeholders.
+ * preserving existing comments, blank lines, and `${ENV_VAR}` placeholders (including
+ * protecting `${ENV_VAR}` templates when patched with empty string `""` unless
+ * `options.overwriteEnvPlaceholdersWithEmpty` is `true`).
  */
 export function applyYamlDocumentPatch(
   rawYaml: string,
   patch: Record<string, unknown>,
+  options?: ApplyYamlDocumentPatchOptions,
 ): string {
   const doc = parseDocument(rawYaml) as Document;
   if (doc.errors.length > 0) {
@@ -287,7 +371,7 @@ export function applyYamlDocumentPatch(
   if (!doc.contents || !isMap(doc.contents)) {
     doc.contents = doc.createNode({});
   }
-  applyYamlPatchNode(doc, [], patch);
+  applyYamlPatchNode(doc, [], patch, options);
   return doc.toString();
 }
 
@@ -407,7 +491,10 @@ export class KiminoConfigServiceImpl extends Service implements KiminoConfigServ
     return nextConfig;
   }
 
-  updateYamlPatch(patch: Record<string, unknown>): KiminoConfig {
+  updateYamlPatch(
+    patch: Record<string, unknown>,
+    options?: ApplyYamlDocumentPatchOptions,
+  ): KiminoConfig {
     if (!this.configPath) {
       throw new Error(
         'Cannot apply YAML patch: no configPath is associated with KiminoConfigService',
@@ -417,7 +504,7 @@ export class KiminoConfigServiceImpl extends Service implements KiminoConfigServ
     const existingYaml = fs.existsSync(this.configPath)
       ? fs.readFileSync(this.configPath, 'utf8')
       : '';
-    const patchedYaml = applyYamlDocumentPatch(existingYaml, patch);
+    const patchedYaml = applyYamlDocumentPatch(existingYaml, patch, options);
 
     const effectiveEnv = this.buildEffectiveEnv();
     const validated = loadKiminoConfig({

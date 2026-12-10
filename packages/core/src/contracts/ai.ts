@@ -15,6 +15,7 @@ export interface LLMToolCall {
   id: string;
   name: string;
   arguments: JsonObject;
+  thoughtSignature?: string;
 }
 
 export interface LLMMessage {
@@ -23,6 +24,7 @@ export interface LLMMessage {
   name?: string;
   toolCallId?: string;
   toolCalls?: LLMToolCall[];
+  providerMessageMeta?: JsonObject;
 }
 
 export interface LLMToolDefinition {
@@ -55,6 +57,7 @@ export interface LLMGenerateResponse {
   toolCalls: LLMToolCall[];
   finishReason: 'stop' | 'tool_calls' | 'length' | 'error';
   usage?: LLMUsage;
+  providerMessageMeta?: JsonObject;
 }
 
 export type LLMStreamChunk =

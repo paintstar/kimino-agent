@@ -91,19 +91,15 @@ function resolveStickerFilePath(ctx: Context, emotion?: SoulEmotionTag): string 
 }
 
 function syncPluginHealthAlias(
-  ctx: Context,
+  _ctx: Context,
   isDisposed: () => boolean,
   update: (pluginId: string) => void,
 ): void {
+  if (isDisposed()) {
+    return;
+  }
   update('channel:feishu');
-  // Also synchronize `channel-feishu` after fiber activation settles in KiminoHost
-  void Promise.resolve()
-    .then(() => Promise.resolve())
-    .then(() => {
-      if (!isDisposed()) {
-        update(name);
-      }
-    });
+  update(name);
 }
 
 function stripFeishuMentionPlaceholders(
@@ -146,6 +142,10 @@ export class FeishuChannelAdapter implements ChannelAdapter {
   }
 
   isSenderAllowed(senderId: string): boolean {
+    const channels = this.ctx.get(KIMINO_SERVICES.CHANNELS);
+    if (channels) {
+      return channels.listAllowedSenders(this.channelId).includes(senderId);
+    }
     const cfg = this.ctx.get(KIMINO_SERVICES.CONFIG)?.get();
     return cfg?.channels.feishu.allowedSenderIds.includes(senderId) ?? false;
   }
@@ -644,7 +644,9 @@ export async function apply(
       if (disposed) {
         return;
       }
-      health.reportReconnecting('channel:feishu', 'Retrying Feishu WS connection', options.backoffOptions);
+      syncPluginHealthAlias(ctx, () => disposed, (id) => {
+        health.reportReconnecting(id, 'Retrying Feishu WS connection', options.backoffOptions);
+      });
       void startTransport();
     }, record.backoffMs);
   };
