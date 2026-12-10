@@ -19,6 +19,7 @@ import {
   type WeixinOfficialChannelPluginOptions,
 } from '@kimino/channel-weixin-official';
 import {
+  ApprovalRequiredError,
   CHATTINESS_TIERS,
   KIMINO_SERVICES,
   KiminoHost,
@@ -390,6 +391,7 @@ export class KiminoDaemon {
 
     try {
       await this.host.start();
+      this.installPersistedAllowlistProvider();
       this.hydratePersistedAllowlist();
       this.attachHostEventLogging();
 
@@ -745,6 +747,7 @@ export class KiminoDaemon {
     await this.host.registerPlugin(
       WebUiPlugin,
       {
+        allowlistFilePath: this.controlPaths.allowlistFilePath,
         diagnosticsProvider: async () =>
           (await runKiminoDoctor({
             config: this.host.config,
@@ -758,6 +761,19 @@ export class KiminoDaemon {
         pluginId: 'plugin-webui',
       },
     );
+  }
+
+  private installPersistedAllowlistProvider(): void {
+    this.host.channels.setExtraAllowlistProvider?.((channel) => {
+      const persisted = loadPersistedAllowlist(this.controlPaths.allowlistFilePath);
+      const out: string[] = [];
+      for (const [rawChannel, senderIds] of Object.entries(persisted)) {
+        if (senderIds && normalizeChannelId(rawChannel) === channel) {
+          out.push(...senderIds);
+        }
+      }
+      return out;
+    });
   }
 
   private hydratePersistedAllowlist(): void {
@@ -900,13 +916,12 @@ export class KiminoDaemon {
         if (!decision && !selectedOptionKey) {
           throw new Error('resolveTicket requires decision ("approve" | "reject") or selectedOptionKey');
         }
-        const existingTicket = this.host.approval.getTicket(token);
         const resolved = this.host.approval.resolveByCallback({
           token,
           ...(decision ? { decision } : {}),
           ...(selectedOptionKey ? { selectedOptionKey } : {}),
           channel: 'cli',
-          senderId: existingTicket?.boundSenderId ?? 'cli-local',
+          senderId: 'cli-local',
           ...(note ? { note } : {}),
         });
         return JSON.parse(JSON.stringify(resolved)) as JsonValue;
@@ -1042,13 +1057,67 @@ export class KiminoDaemon {
         if (!taskId || !decision) {
           throw new Error('tasks.planDecision requires "taskId" and "decision"');
         }
+        const feedback = typeof params.feedback === 'string' ? params.feedback : undefined;
+        const explicitToken =
+          typeof params.approvalToken === 'string' && params.approvalToken.trim()
+            ? params.approvalToken.trim()
+            : undefined;
+        const currentSnap = await workers.getTask(taskId);
+        let effectiveToken = explicitToken;
+
+        if (
+          !explicitToken ||
+          (currentSnap && explicitToken === currentSnap.pendingApprovalToken)
+        ) {
+          const candidateToken = explicitToken ?? currentSnap?.pendingApprovalToken ?? undefined;
+          const existing = candidateToken
+            ? this.host.approval.getTicket(candidateToken)
+            : undefined;
+          if (existing && existing.status === 'pending') {
+            this.host.approval.resolveByCallback({
+              token: existing.token,
+              selectedOptionKey: decision,
+              decision: decision === 'approve' ? 'approve' : 'reject',
+              channel: 'cli',
+              senderId: 'cli-local',
+              ...(feedback ? { note: feedback } : {}),
+            });
+            effectiveToken = existing.token;
+          } else if (existing && existing.status === 'approved') {
+            effectiveToken = existing.token;
+          } else if (
+            currentSnap &&
+            currentSnap.state === 'awaiting_plan_approval' &&
+            (!existing || existing.status === 'expired')
+          ) {
+            if (decision === 'approve') {
+              const minted = this.host.approval.createTicket({
+                actionType: 'worker_plan',
+                summary: `CLI plan approval for task ${taskId} (${currentSnap.title})`,
+                payload: { taskId },
+                boundChannel: 'cli',
+                boundSenderId: 'cli-local',
+              });
+              this.host.approval.resolveByCallback({
+                token: minted.token,
+                selectedOptionKey: 'approve',
+                decision: 'approve',
+                channel: 'cli',
+                senderId: 'cli-local',
+                ...(feedback ? { note: feedback } : {}),
+              });
+              effectiveToken = minted.token;
+            } else {
+              effectiveToken = undefined;
+            }
+          }
+        }
+
         const snap = await workers.submitPlanDecision({
           taskId,
           decision,
-          ...(typeof params.feedback === 'string' ? { feedback: params.feedback } : {}),
-          ...(typeof params.approvalToken === 'string'
-            ? { approvalToken: params.approvalToken }
-            : {}),
+          ...(feedback ? { feedback } : {}),
+          ...(effectiveToken ? { approvalToken: effectiveToken } : {}),
         });
         return JSON.parse(JSON.stringify(snap)) as JsonValue;
       }
@@ -1065,12 +1134,13 @@ export class KiminoDaemon {
         }
 
         // Resolve or mint an authenticated local CLI `worker_merge` approval ticket (`AGENTS.md` §6.1)
-        let approvalToken =
+        const explicitToken =
           typeof params.approvalToken === 'string' && params.approvalToken.trim()
             ? params.approvalToken.trim()
-            : snap.pendingApprovalToken ?? undefined;
+            : undefined;
+        let approvalToken = explicitToken ?? snap.pendingApprovalToken ?? undefined;
 
-        if (approvalToken) {
+        if (approvalToken && (!explicitToken || explicitToken === snap.pendingApprovalToken)) {
           const existing = this.host.approval.getTicket(approvalToken);
           if (existing && existing.status === 'pending') {
             this.host.approval.resolveByCallback({
@@ -1078,10 +1148,28 @@ export class KiminoDaemon {
               selectedOptionKey: 'merge',
               decision: 'approve',
               channel: 'cli',
-              senderId: existing.boundSenderId ?? 'cli-local',
+              senderId: 'cli-local',
+            });
+          } else if (
+            (!existing || existing.status === 'expired') &&
+            snap.state === 'awaiting_merge'
+          ) {
+            approvalToken = undefined;
+          }
+        } else if (explicitToken) {
+          const existing = this.host.approval.getTicket(explicitToken);
+          if (existing && existing.status === 'pending') {
+            this.host.approval.resolveByCallback({
+              token: explicitToken,
+              selectedOptionKey: 'merge',
+              decision: 'approve',
+              channel: 'cli',
+              senderId: 'cli-local',
             });
           }
-        } else {
+        }
+
+        if (!approvalToken) {
           const cliTicket = this.host.approval.createTicket({
             actionType: 'worker_merge',
             summary: `CLI manual merge for task ${taskId} (${snap.title})`,
@@ -1117,17 +1205,24 @@ export class KiminoDaemon {
           throw new Error(`Worker task not found: ${taskId}`);
         }
         if (snap.pendingApprovalToken) {
-          const existing = this.host.approval.getTicket(snap.pendingApprovalToken);
-          if (existing && existing.status === 'pending') {
-            this.host.approval.resolveByCallback({
-              token: existing.token,
-              selectedOptionKey: 'keep_branch',
-              decision: 'approve',
-              channel: 'cli',
-              senderId: existing.boundSenderId ?? 'cli-local',
-            });
-            if (existing.actionType === 'worker_merge') {
-              this.host.approval.consumeApprovedTicket(existing.token, 'worker_merge');
+          try {
+            const existing = this.host.approval.getTicket(snap.pendingApprovalToken);
+            if (existing && existing.status === 'pending') {
+              this.host.approval.resolveByCallback({
+                token: existing.token,
+                selectedOptionKey: 'keep_branch',
+                decision: 'approve',
+                channel: 'cli',
+                senderId: 'cli-local',
+              });
+            }
+            const latest = this.host.approval.getTicket(snap.pendingApprovalToken);
+            if (latest && latest.status === 'approved' && latest.actionType === 'worker_merge') {
+              this.host.approval.consumeApprovedTicket(latest.token, 'worker_merge');
+            }
+          } catch (err) {
+            if (!(err instanceof ApprovalRequiredError)) {
+              throw err;
             }
           }
         }
@@ -1143,19 +1238,51 @@ export class KiminoDaemon {
         }
         const snap = await workers.getTask(taskId);
         if (snap?.pendingApprovalToken) {
-          const existing = this.host.approval.getTicket(snap.pendingApprovalToken);
-          if (existing && existing.status === 'pending') {
-            this.host.approval.resolveByCallback({
-              token: existing.token,
-              selectedOptionKey: 'cancel',
-              decision: 'reject',
-              channel: 'cli',
-              senderId: existing.boundSenderId ?? 'cli-local',
-            });
+          try {
+            const existing = this.host.approval.getTicket(snap.pendingApprovalToken);
+            if (existing && existing.status === 'pending') {
+              this.host.approval.resolveByCallback({
+                token: existing.token,
+                selectedOptionKey: 'cancel',
+                decision: 'reject',
+                channel: 'cli',
+                senderId: 'cli-local',
+              });
+            }
+          } catch (err) {
+            if (!(err instanceof ApprovalRequiredError)) {
+              throw err;
+            }
           }
         }
         const discarded = await workers.discardWorktree(taskId);
         return JSON.parse(JSON.stringify(discarded)) as JsonValue;
+      }
+
+      case 'syncAllowlist': {
+        const rawChannel = typeof params.channel === 'string' ? params.channel.trim() : '';
+        const senderId = typeof params.senderId === 'string' ? params.senderId.trim() : '';
+        const cfgSvc = this.host.ctx.get(KIMINO_SERVICES.CONFIG);
+        const cfgPath = cfgSvc?.getConfigPath();
+        if (cfgSvc && cfgPath && fs.existsSync(cfgPath)) {
+          cfgSvc.reload();
+        }
+        if (rawChannel && senderId) {
+          const channel = normalizeChannelId(rawChannel);
+          savePersistedAllowlistEntry(
+            this.controlPaths.allowlistFilePath,
+            channel,
+            senderId,
+          );
+          this.host.channels.allowSender(channel, senderId);
+        } else {
+          this.hydratePersistedAllowlist();
+        }
+        return {
+          synced: true,
+          ...(rawChannel ? { channel: normalizeChannelId(rawChannel) } : {}),
+          ...(senderId ? { senderId } : {}),
+        };
       }
 
       case 'reloadChannels': {

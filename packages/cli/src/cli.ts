@@ -54,6 +54,8 @@ import {
   normalizeChannelId,
   readPidFile,
   resolveRuntimeControlPaths,
+  savePersistedAllowlistEntry,
+  syncAllowlistToConfigYaml,
 } from './utils.js';
 
 export type BrowserOpener = (url: string) => Promise<void> | void;
@@ -253,7 +255,11 @@ function loadOfflineWorkerTasks(config: KiminoConfig): WorkerTaskSnapshot[] {
     store = new SqliteStore({
       dbPath: config.paths.dbPath,
       embeddingDimensions: config.embedding.dimensions,
+      readonly: true,
     });
+    if (!store.listTables().includes('worker_tasks')) {
+      return [];
+    }
     const rows = store.db
       .prepare('SELECT * FROM worker_tasks ORDER BY created_at ASC, rowid ASC')
       .all() as WorkerTaskRow[];
@@ -287,6 +293,8 @@ function loadOfflineWorkerTasks(config: KiminoConfig): WorkerTaskSnapshot[] {
         updatedAt: row.updated_at,
       };
     });
+  } catch {
+    return [];
   } finally {
     store?.close();
   }
@@ -793,9 +801,52 @@ export function createCliProgram(deps: CliDependencies = {}): Command {
             `✅ 微信个人助手登录成功！(accountId: ${finalStatus.accountId})`,
           );
           writeOut(`   会话凭据已安全落盘 (0600): ${finalStatus.sessionFile}`);
+
+          const homeDir = deps.homeDir ?? os.homedir();
+          const control = resolveRuntimeControlPaths(config.paths.runtimeDir, homeDir);
+          const candidateConfigPath = globals.config
+            ? path.resolve(expandHomePath(globals.config, homeDir))
+            : path.resolve(expandHomePath('~/.kimino/config.yaml', homeDir));
+          const existingConfigPath = fs.existsSync(candidateConfigPath)
+            ? candidateConfigPath
+            : undefined;
+
+          const ownerUserId = finalStatus.ownerUserId?.trim() || undefined;
+          if (ownerUserId) {
+            savePersistedAllowlistEntry(
+              control.allowlistFilePath,
+              'weixin-official',
+              ownerUserId,
+            );
+            if (existingConfigPath) {
+              syncAllowlistToConfigYaml(existingConfigPath, 'weixin-official', ownerUserId);
+            }
+            writeOut(`   已自动将扫码账号 (${ownerUserId}) 加入 weixin-official 白名单。`);
+          }
+
+          const ipc = new DaemonIpcClient({ socketPath: control.socketPath });
+          let hotReloaded = false;
+          if (await ipc.isOnline()) {
+            try {
+              await ipc.call('syncAllowlist', {
+                channel: 'weixin-official',
+                ...(ownerUserId ? { senderId: ownerUserId } : {}),
+              });
+              await ipc.call('reloadChannels', {
+                channels: ['weixin-official'],
+              });
+              hotReloaded = true;
+              writeOut('   🔄 已自动同步白名单并唤醒运行中守护进程热激活微信通道！');
+            } catch {
+              // Ignore transient IPC disconnection if daemon stopped mid-login
+            }
+          }
+
           if (!config.channels.weixinOfficial.enabled) {
             writeOut(
-              '   💡 提示: 请在 config.yaml 中将 channels.weixinOfficial.enabled 设为 true 后重启守护进程。',
+              hotReloaded
+                ? '   💡 提示: 请在 config.yaml 或 Web 控制台中将 channels.weixinOfficial.enabled 设为 true 以开启长轮询收发。'
+                : '   💡 提示: 请在 config.yaml 中将 channels.weixinOfficial.enabled 设为 true 后重启守护进程。',
             );
           }
           return;

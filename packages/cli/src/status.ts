@@ -235,17 +235,16 @@ export async function buildLiveStatusReport(
   const pendingTickets: ApprovalTicket[] = host.approval.listPendingTickets();
 
   const todoSvc = host.ctx.get(KIMINO_SERVICES.TODO);
-  const openTodos: TodoTask[] = todoSvc
-    ? await todoSvc.list({ statuses: ['todo', 'doing'], limit: 10 })
+  const allOpenTodos: TodoTask[] = todoSvc
+    ? await todoSvc.list({ statuses: ['todo', 'doing'] })
     : [];
-  const allOpenTodosCount = todoSvc
-    ? (await todoSvc.list({ statuses: ['todo', 'doing'], limit: 200 })).length
-    : 0;
+  const openTodos = allOpenTodos.slice(0, 10);
+  const allOpenTodosCount = allOpenTodos.length;
 
   const acgSvc = (
     host.ctx as unknown as { get(k: string): AcgRadarService | undefined }
   ).get(KIMINO_ACG_RADAR_SERVICE);
-  const acgEventsCount = acgSvc ? acgSvc.listEvents({ limit: 200 }).length : 0;
+  const acgEventsCount = acgSvc ? acgSvc.listEvents().length : 0;
 
   const billingSvc = (
     host.ctx as unknown as { get(k: string): BillingSubscriptionService | undefined }
@@ -449,53 +448,64 @@ export async function collectKiminoStatus(options: {
       store = new SqliteStore({
         dbPath: config.paths.dbPath,
         embeddingDimensions: config.embedding.dimensions,
+        readonly: true,
       });
 
-      const todoCountRow = store.db
-        .prepare("SELECT COUNT(*) AS cnt FROM tasks WHERE status IN ('todo', 'doing')")
-        .get() as { cnt: number } | undefined;
-      openTodosCount = todoCountRow?.cnt ?? 0;
+      const existingTables = new Set(store.listTables());
 
-      const todoRows = store.db
-        .prepare(
-          "SELECT * FROM tasks WHERE status IN ('todo', 'doing') ORDER BY priority ASC, created_at DESC LIMIT 5",
-        )
-        .all() as TaskRow[];
-      recentOpenTodos = todoRows.map((r) => ({
-        id: r.id,
-        priority: r.priority,
-        status: r.status,
-        title: r.title,
-        ...(r.due_at ? { dueAt: r.due_at } : {}),
-      }));
+      if (existingTables.has('tasks')) {
+        const todoCountRow = store.db
+          .prepare("SELECT COUNT(*) AS cnt FROM tasks WHERE status IN ('todo', 'doing')")
+          .get() as { cnt: number } | undefined;
+        openTodosCount = todoCountRow?.cnt ?? 0;
 
-      const workerRows = store.db
-        .prepare('SELECT * FROM worker_tasks ORDER BY created_at DESC')
-        .all() as WorkerTaskRow[];
-      workerTotalCount = workerRows.length;
-      workerActiveCount = workerRows.filter((r) => ACTIVE_WORKER_STATES.has(r.state)).length;
-      workerAwaitingCount = workerRows.filter((r) =>
-        AWAITING_WORKER_STATES.has(r.state),
-      ).length;
-      recentWorkers = workerRows.slice(0, 5).map((r) => ({
-        id: r.id,
-        driver: r.driver,
-        state: r.state,
-        title: r.title,
-        projectId: r.project_id,
-      }));
+        const todoRows = store.db
+          .prepare(
+            "SELECT * FROM tasks WHERE status IN ('todo', 'doing') ORDER BY priority ASC, created_at DESC LIMIT 5",
+          )
+          .all() as TaskRow[];
+        recentOpenTodos = todoRows.map((r) => ({
+          id: r.id,
+          priority: r.priority,
+          status: r.status,
+          title: r.title,
+          ...(r.due_at ? { dueAt: r.due_at } : {}),
+        }));
+      }
 
-      const acgRows = store.db
-        .prepare('SELECT COUNT(*) AS cnt FROM acg_events')
-        .get() as ({ cnt: number } & Partial<AcgEventRow>) | undefined;
-      acgEventsCount = acgRows?.cnt ?? 0;
+      if (existingTables.has('worker_tasks')) {
+        const workerRows = store.db
+          .prepare('SELECT * FROM worker_tasks ORDER BY created_at DESC')
+          .all() as WorkerTaskRow[];
+        workerTotalCount = workerRows.length;
+        workerActiveCount = workerRows.filter((r) => ACTIVE_WORKER_STATES.has(r.state)).length;
+        workerAwaitingCount = workerRows.filter((r) =>
+          AWAITING_WORKER_STATES.has(r.state),
+        ).length;
+        recentWorkers = workerRows.slice(0, 5).map((r) => ({
+          id: r.id,
+          driver: r.driver,
+          state: r.state,
+          title: r.title,
+          projectId: r.project_id,
+        }));
+      }
 
-      const billRows = store.db
-        .prepare("SELECT COUNT(*) AS cnt FROM billing_subscriptions WHERE status = 'active'")
-        .get() as ({ cnt: number } & Partial<BillingSubscriptionRow>) | undefined;
-      activeBillingCount = billRows?.cnt ?? 0;
+      if (existingTables.has('acg_events')) {
+        const acgRows = store.db
+          .prepare('SELECT COUNT(*) AS cnt FROM acg_events')
+          .get() as ({ cnt: number } & Partial<AcgEventRow>) | undefined;
+        acgEventsCount = acgRows?.cnt ?? 0;
+      }
+
+      if (existingTables.has('billing_subscriptions')) {
+        const billRows = store.db
+          .prepare("SELECT COUNT(*) AS cnt FROM billing_subscriptions WHERE status = 'active'")
+          .get() as ({ cnt: number } & Partial<BillingSubscriptionRow>) | undefined;
+        activeBillingCount = billRows?.cnt ?? 0;
+      }
     } catch {
-      // Ignore unreadable offline DB snapshot
+      // Ignore unreadable or uninitialized offline DB snapshot
     } finally {
       store?.close();
     }

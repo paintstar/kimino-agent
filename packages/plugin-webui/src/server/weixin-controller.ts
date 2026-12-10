@@ -36,6 +36,7 @@ export class WebUiWeixinQrManager {
   private readonly ctx: Context;
   private readonly customHandler?: WeixinQrHandler;
   private readonly customTransport?: WeixinOfficialTransport;
+  private readonly onOwnerAuthenticated?: (ownerUserId: string) => void;
   private standaloneController: WeixinLoginController | null = null;
   private standaloneSessionFile: string | null = null;
   private readonly activeAbortControllers = new Set<AbortController>();
@@ -45,10 +46,12 @@ export class WebUiWeixinQrManager {
     ctx: Context;
     customHandler?: WeixinQrHandler;
     customTransport?: WeixinOfficialTransport;
+    onOwnerAuthenticated?: (ownerUserId: string) => void;
   }) {
     this.ctx = params.ctx;
     this.customHandler = params.customHandler;
     this.customTransport = params.customTransport;
+    this.onOwnerAuthenticated = params.onOwnerAuthenticated;
   }
 
   dispose(): void {
@@ -190,6 +193,7 @@ export class WebUiWeixinQrManager {
   private syncAuthenticatedOwnerToAllowlist(ownerUserId: string): void {
     const channels = this.ctx.get(KIMINO_SERVICES.CHANNELS);
     channels?.allowSender('weixin-official', ownerUserId);
+    this.onOwnerAuthenticated?.(ownerUserId);
 
     const cfgSvc = this.ctx.get(KIMINO_SERVICES.CONFIG);
     if (cfgSvc?.getConfigPath()) {
@@ -203,6 +207,7 @@ export class WebUiWeixinQrManager {
               },
             },
           });
+          channels?.allowSender('weixin-official', ownerUserId);
         } catch {
           // Non-fatal if config file is read-only
         }

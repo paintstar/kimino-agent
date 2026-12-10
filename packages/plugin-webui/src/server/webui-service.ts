@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo, Socket } from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -22,6 +23,7 @@ import {
   redactUrlCredentials,
   type AcgGameId,
   type ApprovalDecision,
+  type ApprovalServiceContract,
   type BillingCycle,
   type ChattinessTier,
   type CreateTodoInput,
@@ -33,11 +35,13 @@ import {
   type SoulEmotionTag,
   type SoulPixelState,
   type TaskStatus,
+  type WorkerBridgeService,
   type WorkerDelegateRequest,
   type WorkerDriverId,
   type WorkerProgressEvent,
   type WorkerSupervisionPolicy,
   type WorkerTaskState,
+  type WorkerUserReplyPayload,
 } from '@kimino/core';
 import { KIMINO_BUTLER_SERVICE } from '@kimino/soul';
 import { KIMINO_ACG_RADAR_SERVICE } from '@kimino/sub-acg-radar';
@@ -123,6 +127,169 @@ const CHANNEL_YAML_KEYS = {
 } as const;
 
 type ManagedImChannelId = keyof typeof CHANNEL_YAML_KEYS;
+type ManagedChannelYamlKey = (typeof CHANNEL_YAML_KEYS)[ManagedImChannelId];
+
+const YAML_KEY_TO_CHANNEL: ReadonlyArray<
+  readonly [ManagedChannelYamlKey, ManagedImChannelId]
+> = [
+  ['feishu', 'feishu'],
+  ['telegram', 'telegram'],
+  ['weixinOfficial', 'weixin-official'],
+  ['qqOfficial', 'qq-official'],
+];
+
+const PERSISTED_CHANNEL_ALIASES: Readonly<Record<string, ManagedImChannelId>> = {
+  feishu: 'feishu',
+  lark: 'feishu',
+  fs: 'feishu',
+  telegram: 'telegram',
+  tg: 'telegram',
+  weixin: 'weixin-official',
+  wechat: 'weixin-official',
+  wx: 'weixin-official',
+  'weixin-official': 'weixin-official',
+  qq: 'qq-official',
+  'qq-official': 'qq-official',
+};
+
+type PersistedAllowlistMap = Partial<Record<string, string[]>>;
+
+function loadPersistedAllowlistFile(allowlistFilePath: string): PersistedAllowlistMap {
+  try {
+    if (!fs.existsSync(allowlistFilePath)) {
+      return {};
+    }
+    const parsed = JSON.parse(fs.readFileSync(allowlistFilePath, 'utf8')) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return {};
+    }
+    const out: PersistedAllowlistMap = {};
+    for (const [channel, list] of Object.entries(parsed as Record<string, unknown>)) {
+      if (Array.isArray(list)) {
+        out[channel] = Array.from(
+          new Set(
+            list.filter(
+              (item): item is string => typeof item === 'string' && item.trim().length > 0,
+            ),
+          ),
+        );
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function writePersistedAllowlistAtomic(
+  allowlistFilePath: string,
+  data: PersistedAllowlistMap,
+): void {
+  fs.mkdirSync(path.dirname(allowlistFilePath), { recursive: true, mode: 0o700 });
+  const tmpPath = `${allowlistFilePath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmpPath, `${JSON.stringify(data, null, 2)}\n`, {
+    encoding: 'utf8',
+    mode: 0o600,
+  });
+  fs.renameSync(tmpPath, allowlistFilePath);
+}
+
+function appendPersistedAllowlistEntry(
+  allowlistFilePath: string,
+  channel: ManagedImChannelId,
+  senderId: string,
+): void {
+  const trimmed = senderId.trim();
+  if (!trimmed) {
+    return;
+  }
+  const current = loadPersistedAllowlistFile(allowlistFilePath);
+  const existing = new Set(current[channel] ?? []);
+  existing.add(trimmed);
+  current[channel] = Array.from(existing);
+  writePersistedAllowlistAtomic(allowlistFilePath, current);
+}
+
+function prunePersistedAllowlistForChannelFile(
+  allowlistFilePath: string,
+  channel: ManagedImChannelId,
+  retainedSenderIds: readonly string[],
+): void {
+  if (!fs.existsSync(allowlistFilePath)) {
+    return;
+  }
+  const retainedSet = new Set(
+    retainedSenderIds.map((id) => id.trim()).filter((id) => id.length > 0),
+  );
+  const current = loadPersistedAllowlistFile(allowlistFilePath);
+  let mutated = false;
+
+  for (const [rawKey, list] of Object.entries(current)) {
+    const normalizedKey = PERSISTED_CHANNEL_ALIASES[rawKey.trim().toLowerCase()];
+    if (normalizedKey !== channel || !Array.isArray(list)) {
+      continue;
+    }
+    const filtered = list.filter((id) => retainedSet.has(id));
+    if (filtered.length !== list.length || rawKey !== channel) {
+      mutated = true;
+      delete current[rawKey];
+      if (filtered.length > 0) {
+        const merged = new Set([...(current[channel] ?? []), ...filtered]);
+        current[channel] = Array.from(merged);
+      }
+    }
+  }
+
+  if (mutated) {
+    writePersistedAllowlistAtomic(allowlistFilePath, current);
+  }
+}
+
+interface AsyncWorkerBridgeMethods {
+  delegateTaskAsync(request: WorkerDelegateRequest): Promise<unknown>;
+  submitPlanDecisionAsync(input: {
+    taskId: string;
+    decision: 'approve' | 'revise' | 'cancel';
+    feedback?: string;
+    approvalToken?: string;
+  }): Promise<unknown>;
+  replyToWorkerAsync(payload: WorkerUserReplyPayload): Promise<unknown>;
+}
+
+function hasDelegateTaskAsync(
+  svc: WorkerBridgeService,
+): svc is WorkerBridgeService & Pick<AsyncWorkerBridgeMethods, 'delegateTaskAsync'> {
+  return (
+    'delegateTaskAsync' in svc &&
+    typeof (svc as Partial<AsyncWorkerBridgeMethods>).delegateTaskAsync === 'function'
+  );
+}
+
+function hasSubmitPlanDecisionAsync(
+  svc: WorkerBridgeService,
+): svc is WorkerBridgeService & Pick<AsyncWorkerBridgeMethods, 'submitPlanDecisionAsync'> {
+  return (
+    'submitPlanDecisionAsync' in svc &&
+    typeof (svc as Partial<AsyncWorkerBridgeMethods>).submitPlanDecisionAsync === 'function'
+  );
+}
+
+function hasReplyToWorkerAsync(
+  svc: WorkerBridgeService,
+): svc is WorkerBridgeService & Pick<AsyncWorkerBridgeMethods, 'replyToWorkerAsync'> {
+  return (
+    'replyToWorkerAsync' in svc &&
+    typeof (svc as Partial<AsyncWorkerBridgeMethods>).replyToWorkerAsync === 'function'
+  );
+}
+
+function isAsyncWorkerRequested(url: URL, body: Record<string, unknown>): boolean {
+  if (body.async === true) {
+    return true;
+  }
+  const queryVal = url.searchParams.get('async')?.trim().toLowerCase();
+  return queryVal === '1' || queryVal === 'true';
+}
 
 class HttpStatusError extends Error {
   readonly statusCode: number;
@@ -219,6 +386,16 @@ export class WebUiService extends Service {
       ...(params.options.weixinTransport
         ? { customTransport: params.options.weixinTransport }
         : {}),
+      onOwnerAuthenticated: (ownerUserId) => {
+        const allowlistFile = this.resolveAllowlistFilePath();
+        if (allowlistFile) {
+          try {
+            appendPersistedAllowlistEntry(allowlistFile, 'weixin-official', ownerUserId);
+          } catch {
+            // Non-fatal if runtime sessions dir is read-only
+          }
+        }
+      },
     });
   }
 
@@ -494,6 +671,31 @@ export class WebUiService extends Service {
 
   private getDisplayName(): string {
     return this.getConfig().soul.displayName?.trim() || 'Kimino';
+  }
+
+  /**
+   * Resolves the runtime `sessions/paired-allowlist.json` path while strictly protecting
+   * the host's real `~/.kimino` directory when running isolated tests whose `configPath`
+   * lives outside `~/.kimino` (or pure in-memory tests with no `configPath`).
+   */
+  private resolveAllowlistFilePath(): string | undefined {
+    if (this.options.allowlistFilePath) {
+      return path.resolve(this.options.allowlistFilePath);
+    }
+    const cfgSvc = this.ctx.get(KIMINO_SERVICES.CONFIG);
+    const configPath = cfgSvc?.getConfigPath();
+    if (!cfgSvc || !configPath) {
+      return undefined;
+    }
+    const cfg = cfgSvc.get();
+    const hostDefaultRuntimeDir = path.resolve(os.homedir(), '.kimino');
+    const configuredRuntimeDir = path.resolve(expandHomePath(cfg.paths.runtimeDir));
+    const configDir = path.resolve(path.dirname(configPath));
+    const effectiveRuntimeDir =
+      configuredRuntimeDir === hostDefaultRuntimeDir && configDir !== hostDefaultRuntimeDir
+        ? configDir
+        : configuredRuntimeDir;
+    return path.join(effectiveRuntimeDir, 'sessions', 'paired-allowlist.json');
   }
 
   private setCommonSecurityHeaders(res: ServerResponse): void {
@@ -944,8 +1146,13 @@ export class WebUiService extends Service {
 
     if (pathname === '/api/workers/delegate' && method === 'POST') {
       const body = await this.readJsonBody(req);
-      const task = await this.handleWorkerDelegate(body);
-      this.sendJson(res, 200, { ok: true, task });
+      const asyncRequested = isAsyncWorkerRequested(url, body);
+      const { task, executedAsync } = await this.handleWorkerDelegate(body, asyncRequested);
+      this.sendJson(res, executedAsync ? 202 : 200, {
+        ok: true,
+        ...(executedAsync ? { async: true } : {}),
+        task,
+      });
       return;
     }
 
@@ -955,8 +1162,18 @@ export class WebUiService extends Service {
       const taskId = safeDecodeSegment(workerActionMatch[1]!);
       const action = workerActionMatch[2]!;
       const body = await this.readJsonBody(req);
-      const task = await this.handleWorkerTaskAction(taskId, action, body);
-      this.sendJson(res, 200, { ok: true, task });
+      const asyncRequested = isAsyncWorkerRequested(url, body);
+      const { task, executedAsync } = await this.handleWorkerTaskAction(
+        taskId,
+        action,
+        body,
+        asyncRequested,
+      );
+      this.sendJson(res, executedAsync ? 202 : 200, {
+        ok: true,
+        ...(executedAsync ? { async: true } : {}),
+        task,
+      });
       return;
     }
 
@@ -1134,6 +1351,13 @@ export class WebUiService extends Service {
       weixinQuickStatus = undefined;
     }
 
+    const resolveChannelAllowlist = (
+      channelId: ManagedImChannelId,
+      configList: readonly string[],
+    ): string[] => {
+      return channelsSvc ? channelsSvc.listAllowedSenders(channelId) : [...configList];
+    };
+
     const channelsOverview = [
       {
         id: 'feishu',
@@ -1144,7 +1368,10 @@ export class WebUiService extends Service {
         credentialsConfigured: Boolean(
           cfg.channels.feishu.appId.trim() && cfg.channels.feishu.appSecret.trim(),
         ),
-        allowedSenderIds: cfg.channels.feishu.allowedSenderIds,
+        allowedSenderIds: resolveChannelAllowlist(
+          'feishu',
+          cfg.channels.feishu.allowedSenderIds,
+        ),
       },
       {
         id: 'telegram',
@@ -1153,7 +1380,10 @@ export class WebUiService extends Service {
         enabled: cfg.channels.telegram.enabled,
         adapterRegistered: Boolean(channelsSvc?.getAdapter('telegram')),
         credentialsConfigured: Boolean(cfg.channels.telegram.botToken.trim()),
-        allowedSenderIds: cfg.channels.telegram.allowedSenderIds,
+        allowedSenderIds: resolveChannelAllowlist(
+          'telegram',
+          cfg.channels.telegram.allowedSenderIds,
+        ),
       },
       {
         id: 'weixin-official',
@@ -1164,7 +1394,10 @@ export class WebUiService extends Service {
         credentialsConfigured:
           weixinQuickStatus?.state === 'authenticated' ||
           fs.existsSync(expandHomePath(cfg.channels.weixinOfficial.sessionFile)),
-        allowedSenderIds: cfg.channels.weixinOfficial.allowedSenderIds,
+        allowedSenderIds: resolveChannelAllowlist(
+          'weixin-official',
+          cfg.channels.weixinOfficial.allowedSenderIds,
+        ),
         ...(weixinQuickStatus ? { loginStatus: weixinQuickStatus } : {}),
       },
       {
@@ -1176,7 +1409,10 @@ export class WebUiService extends Service {
         credentialsConfigured: Boolean(
           cfg.channels.qqOfficial.appId.trim() && cfg.channels.qqOfficial.clientSecret.trim(),
         ),
-        allowedSenderIds: cfg.channels.qqOfficial.allowedSenderIds,
+        allowedSenderIds: resolveChannelAllowlist(
+          'qq-official',
+          cfg.channels.qqOfficial.allowedSenderIds,
+        ),
       },
     ];
 
@@ -1186,14 +1422,17 @@ export class WebUiService extends Service {
     );
     const pendingApprovals = approvalSvc ? approvalSvc.listPendingTickets() : [];
 
-    const todosList = todoSvc ? await todoSvc.list({ limit: 50 }) : [];
-    const openTodosCount = todosList.filter(
+    // P2-4: Decouple full-collection totals from preview slices (`limit: 50` / `limit: 30`)
+    const allTodos = todoSvc ? await todoSvc.list() : [];
+    const openTodosCount = allTodos.filter(
       (t) => t.status === 'todo' || t.status === 'doing',
     ).length;
-    const doneTodosCount = todosList.filter((t) => t.status === 'done').length;
+    const doneTodosCount = allTodos.filter((t) => t.status === 'done').length;
+    const recentTodosPreview = allTodos.slice(0, 50);
 
-    const acgEvents = acgSvc ? acgSvc.listEvents({ limit: 30 }) : [];
-    const acgCodesCount = acgEvents.reduce((acc, ev) => acc + ev.codes.length, 0);
+    const allAcgEvents = acgSvc ? acgSvc.listEvents() : [];
+    const acgCodesCount = allAcgEvents.reduce((acc, ev) => acc + ev.codes.length, 0);
+    const recentAcgPreview = allAcgEvents.slice(0, 30);
 
     const burnRate = billingSvc
       ? billingSvc.analyzeBurnRate()
@@ -1263,15 +1502,17 @@ export class WebUiService extends Service {
       channels: channelsOverview,
       activeWorkers,
       recentWorkers: allWorkerTasks.slice(0, 10),
+      recentTodos: recentTodosPreview,
+      recentAcgEvents: recentAcgPreview,
       pendingApprovals,
       stats: {
         todos: {
-          total: todosList.length,
+          total: allTodos.length,
           open: openTodosCount,
           done: doneTodosCount,
         },
         acg: {
-          totalEvents: acgEvents.length,
+          totalEvents: allAcgEvents.length,
           codesCount: acgCodesCount,
         },
         billing: {
@@ -1550,8 +1791,46 @@ export class WebUiService extends Service {
       configPath && fs.existsSync(configPath) ? fs.readFileSync(configPath, 'utf8') : '';
     const cleanedPatch = preserveExistingYamlArraySecrets(existingRawYaml, strippedPatch);
 
+    // P1-7: Track channels whose `allowedSenderIds` was explicitly patched so removed IDs
+    // are pruned from `paired-allowlist.json` and immediately revoked in `kimino.channels`.
+    const explicitlyPatchedAllowlists: Array<{
+      yamlKey: ManagedChannelYamlKey;
+      channelId: ManagedImChannelId;
+    }> = [];
+    if (
+      cleanedPatch.channels &&
+      typeof cleanedPatch.channels === 'object' &&
+      !Array.isArray(cleanedPatch.channels)
+    ) {
+      const channelsPatchObj = cleanedPatch.channels as Record<string, unknown>;
+      for (const [yamlKey, channelId] of YAML_KEY_TO_CHANNEL) {
+        const chEntry = channelsPatchObj[yamlKey];
+        if (
+          chEntry &&
+          typeof chEntry === 'object' &&
+          !Array.isArray(chEntry) &&
+          Array.isArray((chEntry as Record<string, unknown>).allowedSenderIds)
+        ) {
+          explicitlyPatchedAllowlists.push({ yamlKey, channelId });
+        }
+      }
+    }
+
     try {
       const updated = cfgSvc.updateYamlPatch(cleanedPatch);
+
+      if (explicitlyPatchedAllowlists.length > 0) {
+        const allowlistFilePath = this.resolveAllowlistFilePath();
+        const channelsSvc = this.ctx.get(KIMINO_SERVICES.CHANNELS);
+        for (const { yamlKey, channelId } of explicitlyPatchedAllowlists) {
+          const nextIds = updated.channels[yamlKey].allowedSenderIds;
+          if (allowlistFilePath) {
+            prunePersistedAllowlistForChannelFile(allowlistFilePath, channelId, nextIds);
+          }
+          channelsSvc?.replaceAllowlist(channelId, nextIds);
+        }
+      }
+
       // Keep live AttentionGate chattiness in sync if `attention.defaultChattiness` was updated
       const attPatch = cleanedPatch.attention as Record<string, unknown> | undefined;
       if (
@@ -1767,6 +2046,13 @@ export class WebUiService extends Service {
       throw new HttpStatusError(404, '配对码无效或已过期');
     }
 
+    const allowlistFilePath = this.resolveAllowlistFilePath();
+    let persistedToAllowlist = false;
+    if (allowlistFilePath) {
+      appendPersistedAllowlistEntry(allowlistFilePath, channel, approved.senderId);
+      persistedToAllowlist = true;
+    }
+
     const cfgSvc = this.requireConfigService();
     const yamlKey = CHANNEL_YAML_KEYS[channel];
     let persistedToYaml = false;
@@ -1781,6 +2067,7 @@ export class WebUiService extends Service {
           },
         },
       });
+      channelsSvc.allowSender(channel, approved.senderId);
       persistedToYaml = true;
     }
 
@@ -1789,6 +2076,7 @@ export class WebUiService extends Service {
       channel,
       senderId: approved.senderId,
       persistedToYaml,
+      persistedToAllowlist,
     };
   }
 
@@ -1846,7 +2134,80 @@ export class WebUiService extends Service {
     };
   }
 
-  private async handleWorkerDelegate(body: Record<string, unknown>): Promise<unknown> {
+  private mintAndApproveWebUiWorkerTicket(
+    approvalSvc: ApprovalServiceContract,
+    params: {
+      actionType: 'worker_plan' | 'worker_merge';
+      taskId: string;
+      title: string;
+      selectedOptionKey: 'approve' | 'merge';
+      feedback?: string;
+    },
+  ): string {
+    const minted = approvalSvc.createTicket({
+      actionType: params.actionType,
+      summary: `WebUI local ${params.actionType} re-authorization for task ${params.taskId} (${params.title})`,
+      payload: { taskId: params.taskId },
+      boundChannel: 'webui',
+      boundSenderId: 'webui-local',
+    });
+    approvalSvc.resolveByCallback({
+      token: minted.token,
+      selectedOptionKey: params.selectedOptionKey,
+      decision: 'approve',
+      channel: 'webui',
+      senderId: 'webui-local',
+      ...(params.feedback ? { note: params.feedback } : {}),
+    });
+    return minted.token;
+  }
+
+  /**
+   * Safely closes a task's pending approval ticket before `keep` / `discard` mutates the worktree,
+   * tolerating expired, missing, or already-resolved/consumed tickets without throwing a 403 error.
+   */
+  private closeWorkerTicketSafely(
+    token: string | null | undefined,
+    mode: 'keep' | 'discard',
+  ): void {
+    if (!token) {
+      return;
+    }
+    const approvalSvc = this.ctx.get(KIMINO_SERVICES.APPROVAL);
+    if (!approvalSvc) {
+      return;
+    }
+    try {
+      const existingTicket = approvalSvc.getTicket(token);
+      if (!existingTicket) {
+        return;
+      }
+      if (existingTicket.status === 'pending') {
+        approvalSvc.resolveByCallback({
+          token,
+          selectedOptionKey: mode === 'keep' ? 'keep_branch' : 'cancel',
+          decision: mode === 'keep' ? 'approve' : 'reject',
+          channel: 'webui',
+          senderId: 'webui-local',
+        });
+      }
+      if (mode === 'keep') {
+        const latest = approvalSvc.getTicket(token);
+        if (latest && latest.status === 'approved' && latest.actionType === 'worker_merge') {
+          approvalSvc.consumeApprovedTicket(token, 'worker_merge');
+        }
+      }
+    } catch (err) {
+      if (!(err instanceof ApprovalRequiredError)) {
+        throw err;
+      }
+    }
+  }
+
+  private async handleWorkerDelegate(
+    body: Record<string, unknown>,
+    asyncRequested: boolean = false,
+  ): Promise<{ task: unknown; executedAsync: boolean }> {
     const workersSvc = this.ctx.get(KIMINO_SERVICES.WORKERS);
     if (!workersSvc) {
       throw new HttpStatusError(503, '外部编码代理桥接服务 (kimino.workers) 未挂载');
@@ -1885,14 +2246,21 @@ export class WebUiService extends Service {
       requestedBySenderId: 'webui-local',
     };
 
-    return workersSvc.delegateTask(req);
+    if (asyncRequested && hasDelegateTaskAsync(workersSvc)) {
+      const task = await workersSvc.delegateTaskAsync(req);
+      return { task, executedAsync: true };
+    }
+
+    const task = await workersSvc.delegateTask(req);
+    return { task, executedAsync: false };
   }
 
   private async handleWorkerTaskAction(
     taskId: string,
     action: string,
     body: Record<string, unknown>,
-  ): Promise<unknown> {
+    asyncRequested: boolean = false,
+  ): Promise<{ task: unknown; executedAsync: boolean }> {
     const workersSvc = this.ctx.get(KIMINO_SERVICES.WORKERS);
     if (!workersSvc) {
       throw new HttpStatusError(503, '外部编码代理桥接服务 (kimino.workers) 未挂载');
@@ -1907,33 +2275,91 @@ export class WebUiService extends Service {
         typeof body.feedback === 'string' && body.feedback.trim()
           ? body.feedback.trim()
           : undefined;
-      const approvalToken =
+      const suppliedToken =
         typeof body.approvalToken === 'string' && body.approvalToken.trim()
           ? body.approvalToken.trim()
           : undefined;
 
-      // If an unapproved pending ticket token was supplied directly from the WebUI button, resolve it first
-      if (approvalToken) {
-        const approvalSvc = this.ctx.get(KIMINO_SERVICES.APPROVAL);
-        const existingTicket = approvalSvc?.getTicket(approvalToken);
-        if (existingTicket && existingTicket.status === 'pending') {
-          approvalSvc?.resolveByCallback({
-            token: approvalToken,
-            decision: decision === 'approve' ? 'approve' : 'reject',
-            selectedOptionKey: decision,
-            channel: 'webui',
-            senderId: 'webui-local',
-            ...(feedback ? { note: feedback } : {}),
-          });
+      const snap = await workersSvc.getTask(taskId);
+      const approvalSvc = this.ctx.get(KIMINO_SERVICES.APPROVAL);
+      let effectiveApprovalToken: string | undefined = suppliedToken;
+
+      if (approvalSvc) {
+        if (suppliedToken && snap && suppliedToken !== snap.pendingApprovalToken) {
+          const suppliedTicket = approvalSvc.getTicket(suppliedToken);
+          if (
+            suppliedTicket &&
+            suppliedTicket.status === 'pending' &&
+            suppliedTicket.actionType === 'worker_plan' &&
+            (typeof suppliedTicket.payload.taskId !== 'string' ||
+              suppliedTicket.payload.taskId === taskId)
+          ) {
+            approvalSvc.resolveByCallback({
+              token: suppliedToken,
+              decision: decision === 'approve' ? 'approve' : 'reject',
+              selectedOptionKey: decision,
+              channel: 'webui',
+              senderId: 'webui-local',
+              ...(feedback ? { note: feedback } : {}),
+            });
+          }
+        } else {
+          const candidateToken = suppliedToken ?? snap?.pendingApprovalToken ?? undefined;
+          const existingTicket = candidateToken ? approvalSvc.getTicket(candidateToken) : undefined;
+
+          if (existingTicket && existingTicket.status === 'pending') {
+            approvalSvc.resolveByCallback({
+              token: existingTicket.token,
+              decision: decision === 'approve' ? 'approve' : 'reject',
+              selectedOptionKey: decision,
+              channel: 'webui',
+              senderId: 'webui-local',
+              ...(feedback ? { note: feedback } : {}),
+            });
+            effectiveApprovalToken = existingTicket.token;
+          } else if (existingTicket && existingTicket.status === 'approved') {
+            effectiveApprovalToken = existingTicket.token;
+          } else if (
+            snap &&
+            snap.state === 'awaiting_plan_approval' &&
+            (!existingTicket || existingTicket.status === 'expired')
+          ) {
+            // P1-6: Re-mint a fresh one-time `worker_plan` ticket bound to `taskId` when the
+            // original pending ticket expired or is absent after a daemon restart.
+            if (decision === 'approve') {
+              effectiveApprovalToken = this.mintAndApproveWebUiWorkerTicket(approvalSvc, {
+                actionType: 'worker_plan',
+                taskId,
+                title: snap.title,
+                selectedOptionKey: 'approve',
+                ...(feedback ? { feedback } : {}),
+              });
+            } else {
+              effectiveApprovalToken = undefined;
+            }
+          }
         }
       }
 
-      return workersSvc.submitPlanDecision({
+      const planInput: {
+        taskId: string;
+        decision: 'approve' | 'revise' | 'cancel';
+        feedback?: string;
+        approvalToken?: string;
+      } = {
         taskId,
         decision,
         ...(feedback ? { feedback } : {}),
-        ...(approvalToken ? { approvalToken } : {}),
-      });
+        ...(effectiveApprovalToken ? { approvalToken: effectiveApprovalToken } : {}),
+      };
+
+      if (asyncRequested && hasSubmitPlanDecisionAsync(workersSvc)) {
+        const task = await workersSvc.submitPlanDecisionAsync(planInput);
+        return { task, executedAsync: true };
+      }
+
+      const task = await workersSvc.submitPlanDecision(planInput);
+      return { task, executedAsync: false };
     }
 
     if (action === 'reply') {
@@ -1952,77 +2378,150 @@ export class WebUiService extends Service {
           ? (decisionRaw as 'approve' | 'revise' | 'keep_branch' | 'merge' | 'cancel')
           : undefined;
 
-      return workersSvc.replyToWorker({
+      // P0-3 & P0-5 Fail-Closed: Resolve cross-channel high-risk ticket as `webui`/`webui-local`
+      // ONLY when an explicit `decision` (`'approve' | 'revise' | 'cancel'`) was submitted.
+      // NEVER pre-approve when `decision` is omitted (`undefined`).
+      if (decision === 'approve' || decision === 'revise' || decision === 'cancel') {
+        const approvalSvc = this.ctx.get(KIMINO_SERVICES.APPROVAL);
+        if (approvalSvc) {
+          const snap = await workersSvc.getTask(taskId);
+          const targetToken = approvalToken ?? snap?.pendingApprovalToken ?? undefined;
+          const existingTicket = targetToken ? approvalSvc.getTicket(targetToken) : undefined;
+          if (
+            existingTicket &&
+            existingTicket.status === 'pending' &&
+            existingTicket.actionType === 'worker_high_risk' &&
+            typeof existingTicket.payload.taskId === 'string' &&
+            existingTicket.payload.taskId.trim() === taskId &&
+            (!snap?.pendingApprovalToken || existingTicket.token === snap.pendingApprovalToken)
+          ) {
+            approvalSvc.resolveByCallback({
+              token: existingTicket.token,
+              decision: decision === 'approve' ? 'approve' : 'reject',
+              selectedOptionKey: decision,
+              channel: 'webui',
+              senderId: 'webui-local',
+              ...(message ? { note: message } : {}),
+            });
+          }
+        }
+      }
+
+      const replyPayload: WorkerUserReplyPayload = {
         taskId,
         ...(message ? { message } : {}),
         ...(approvalToken ? { approvalToken } : {}),
         ...(decision ? { decision } : {}),
-      });
+      };
+
+      if (asyncRequested && hasReplyToWorkerAsync(workersSvc)) {
+        const task = await workersSvc.replyToWorkerAsync(replyPayload);
+        return { task, executedAsync: true };
+      }
+
+      const task = await workersSvc.replyToWorker(replyPayload);
+      return { task, executedAsync: false };
     }
 
     if (action === 'merge') {
-      const approvalToken =
+      const suppliedToken =
         typeof body.approvalToken === 'string' ? body.approvalToken.trim() : '';
-      if (!approvalToken) {
-        throw new HttpStatusError(400, '合入主分支必须提供有效的 approvalToken');
-      }
-      if (body.resolveTicketInWebUi === true) {
-        const approvalSvc = this.ctx.get(KIMINO_SERVICES.APPROVAL);
-        const existingTicket = approvalSvc?.getTicket(approvalToken);
-        if (existingTicket && existingTicket.status === 'pending') {
-          approvalSvc?.resolveByCallback({
-            token: approvalToken,
+      const snap = await workersSvc.getTask(taskId);
+      const approvalSvc = this.ctx.get(KIMINO_SERVICES.APPROVAL);
+
+      let effectiveToken = suppliedToken;
+
+      if (suppliedToken && snap && suppliedToken !== snap.pendingApprovalToken) {
+        if (body.resolveTicketInWebUi === true && approvalSvc) {
+          const suppliedTicket = approvalSvc.getTicket(suppliedToken);
+          if (
+            suppliedTicket &&
+            suppliedTicket.status === 'pending' &&
+            suppliedTicket.actionType === 'worker_merge' &&
+            typeof suppliedTicket.payload.taskId === 'string' &&
+            suppliedTicket.payload.taskId.trim() === taskId
+          ) {
+            approvalSvc.resolveByCallback({
+              token: suppliedToken,
+              selectedOptionKey: 'merge',
+              decision: 'approve',
+              channel: 'webui',
+              senderId: 'webui-local',
+            });
+          }
+        }
+      } else {
+        const candidateToken = suppliedToken || snap?.pendingApprovalToken || '';
+        const existingTicket =
+          candidateToken && approvalSvc ? approvalSvc.getTicket(candidateToken) : undefined;
+
+        if (existingTicket) {
+          if (existingTicket.status === 'pending') {
+            if (body.resolveTicketInWebUi === true && approvalSvc) {
+              approvalSvc.resolveByCallback({
+                token: existingTicket.token,
+                selectedOptionKey: 'merge',
+                decision: 'approve',
+                channel: 'webui',
+                senderId: 'webui-local',
+              });
+              effectiveToken = existingTicket.token;
+            } else if (!suppliedToken) {
+              throw new HttpStatusError(400, '合入主分支必须提供有效的 approvalToken');
+            } else {
+              effectiveToken = existingTicket.token;
+            }
+          } else if (
+            existingTicket.status === 'expired' &&
+            snap &&
+            snap.state === 'awaiting_merge' &&
+            approvalSvc
+          ) {
+            // P1-6: Re-mint a fresh one-time `worker_merge` ticket bound to `taskId`
+            effectiveToken = this.mintAndApproveWebUiWorkerTicket(approvalSvc, {
+              actionType: 'worker_merge',
+              taskId,
+              title: snap.title,
+              selectedOptionKey: 'merge',
+            });
+          } else {
+            effectiveToken = existingTicket.token;
+          }
+        } else if (snap && snap.state === 'awaiting_merge' && approvalSvc) {
+          // P1-6: Re-mint when `pendingApprovalToken` is missing/evicted on a valid `awaiting_merge` task
+          effectiveToken = this.mintAndApproveWebUiWorkerTicket(approvalSvc, {
+            actionType: 'worker_merge',
+            taskId,
+            title: snap.title,
             selectedOptionKey: 'merge',
-            decision: 'approve',
-            channel: 'webui',
-            senderId: 'webui-local',
           });
+        } else if (!candidateToken) {
+          throw new HttpStatusError(400, '合入主分支必须提供有效的 approvalToken');
+        } else {
+          effectiveToken = candidateToken;
         }
       }
-      return workersSvc.mergeWorktree({ taskId, approvalToken });
+
+      const task = await workersSvc.mergeWorktree({ taskId, approvalToken: effectiveToken });
+      return { task, executedAsync: false };
     }
 
     if (action === 'keep') {
       const existingSnap = await workersSvc.getTask(taskId);
-      const pendingToken = existingSnap?.pendingApprovalToken;
-      const kept = await workersSvc.keepWorktreeBranch(taskId);
-      if (pendingToken) {
-        const approvalSvc = this.ctx.get(KIMINO_SERVICES.APPROVAL);
-        const existingTicket = approvalSvc?.getTicket(pendingToken);
-        if (existingTicket && existingTicket.status === 'pending') {
-          approvalSvc?.resolveByCallback({
-            token: pendingToken,
-            selectedOptionKey: 'keep_branch',
-            decision: 'approve',
-            channel: 'webui',
-            senderId: 'webui-local',
-          });
-          if (existingTicket.actionType === 'worker_merge') {
-            approvalSvc?.consumeApprovedTicket(pendingToken, 'worker_merge');
-          }
-        }
+      if (existingSnap?.pendingApprovalToken) {
+        this.closeWorkerTicketSafely(existingSnap.pendingApprovalToken, 'keep');
       }
-      return kept;
+      const kept = await workersSvc.keepWorktreeBranch(taskId);
+      return { task: kept, executedAsync: false };
     }
 
     if (action === 'discard') {
       const existingSnap = await workersSvc.getTask(taskId);
-      const pendingToken = existingSnap?.pendingApprovalToken;
-      const discarded = await workersSvc.discardWorktree(taskId);
-      if (pendingToken) {
-        const approvalSvc = this.ctx.get(KIMINO_SERVICES.APPROVAL);
-        const existingTicket = approvalSvc?.getTicket(pendingToken);
-        if (existingTicket && existingTicket.status === 'pending') {
-          approvalSvc?.resolveByCallback({
-            token: pendingToken,
-            selectedOptionKey: 'cancel',
-            decision: 'reject',
-            channel: 'webui',
-            senderId: 'webui-local',
-          });
-        }
+      if (existingSnap?.pendingApprovalToken) {
+        this.closeWorkerTicketSafely(existingSnap.pendingApprovalToken, 'discard');
       }
-      return discarded;
+      const discarded = await workersSvc.discardWorktree(taskId);
+      return { task: discarded, executedAsync: false };
     }
 
     throw new HttpStatusError(400, `Unknown worker action: ${action}`);

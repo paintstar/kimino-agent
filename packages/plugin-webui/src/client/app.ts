@@ -350,11 +350,14 @@ class KiminoConsoleApp {
           this.activeTab === 'workers' &&
           (ev.type === 'state_changed' ||
             ev.type === 'plan_ready' ||
+            ev.type === 'question_asked' ||
+            ev.type === 'high_risk_approval_needed' ||
             ev.type === 'merge_ready' ||
             ev.type === 'completed' ||
             ev.type === 'failed')
         ) {
           void this.loadApprovalsAndWorkers();
+          void this.refreshOverview();
         }
       } catch {
         // Ignore
@@ -897,6 +900,7 @@ class KiminoConsoleApp {
         (config.attention as {
           quietHours?: { enabled?: boolean; start?: string; end?: string };
         }) ?? {};
+      const quietEnabled = att.quietHours?.enabled ?? true;
 
       const renderModeSelect = (id: string, current: string): string =>
         `<select id="${id}">
@@ -921,6 +925,9 @@ class KiminoConsoleApp {
         <label class="field">
           <span>夜间免打扰时段 (HH:MM - HH:MM)</span>
           <div class="secret-input-group">
+            <label class="clear-check-label" title="开启或关闭夜间免打扰时段 (attention.quietHours.enabled)">
+              <input type="checkbox" id="cfg-quiet-enabled" ${quietEnabled ? 'checked' : ''} />启用
+            </label>
             <input type="text" id="cfg-quiet-start" value="${escapeHtml(att.quietHours?.start ?? '00:30')}" style="width:84px" />
             <span>~</span>
             <input type="text" id="cfg-quiet-end" value="${escapeHtml(att.quietHours?.end ?? '08:30')}" style="width:84px" />
@@ -984,6 +991,9 @@ class KiminoConsoleApp {
       maxTokens: Number(readVal(`[data-slot-field="${slot}.maxTokens"]`) || '4096'),
     });
 
+    const quietEnabledEl = document.querySelector<HTMLInputElement>('#cfg-quiet-enabled');
+    const quietEnabled = quietEnabledEl ? quietEnabledEl.checked : true;
+
     const patch = {
       llm: {
         slots: {
@@ -1003,6 +1013,7 @@ class KiminoConsoleApp {
       },
       attention: {
         quietHours: {
+          enabled: quietEnabled,
           start: readVal('#cfg-quiet-start') || '00:30',
           end: readVal('#cfg-quiet-end') || '08:30',
         },
@@ -1018,6 +1029,7 @@ class KiminoConsoleApp {
         },
       );
       this.fullConfig = res.config;
+      this.renderLlmSlotsEditor(res.config);
       await this.refreshOverview();
       this.showToast('模型槽位与系统配置已无损写入 config.yaml 并实时生效', 'ok');
     } catch (err) {
@@ -1274,6 +1286,61 @@ class KiminoConsoleApp {
         return;
       }
 
+      const revokeBtn = (ev.target as HTMLElement).closest<HTMLButtonElement>(
+        '[data-revoke-channel]',
+      );
+      if (revokeBtn) {
+        const cfgKey = revokeBtn.dataset.revokeChannel;
+        const senderToRemove = revokeBtn.dataset.revokeSender;
+        if (!cfgKey || !senderToRemove || !this.overview) return;
+        const ch = this.overview.channels.find((c) => c.configKey === cfgKey);
+        if (!ch) return;
+        const nextAllowed = ch.allowedSenderIds.filter((id) => id !== senderToRemove);
+        try {
+          await apiFetch('/api/config', {
+            method: 'PATCH',
+            body: { channels: { [cfgKey]: { allowedSenderIds: nextAllowed } } },
+          });
+          await this.refreshOverview();
+          this.renderChannelsManagement();
+          this.showToast(`已从 ${ch.label} 白名单移除 ${senderToRemove}`, 'ok');
+        } catch (err) {
+          this.showToast(err instanceof Error ? err.message : String(err), 'err');
+        }
+        return;
+      }
+
+      const addAllowBtn = (ev.target as HTMLElement).closest<HTMLButtonElement>(
+        '[data-add-allowlist-channel]',
+      );
+      if (addAllowBtn) {
+        const cfgKey = addAllowBtn.dataset.addAllowlistChannel;
+        if (!cfgKey || !this.overview) return;
+        const ch = this.overview.channels.find((c) => c.configKey === cfgKey);
+        const inputEl = document.getElementById(
+          `allowlist-add-input-${cfgKey}`,
+        ) as HTMLInputElement | null;
+        const newSender = inputEl?.value.trim() ?? '';
+        if (!ch || !newSender) {
+          this.showToast('请输入要加入白名单的账号 ID', 'err');
+          return;
+        }
+        const nextAllowed = Array.from(new Set([...ch.allowedSenderIds, newSender]));
+        try {
+          await apiFetch('/api/config', {
+            method: 'PATCH',
+            body: { channels: { [cfgKey]: { allowedSenderIds: nextAllowed } } },
+          });
+          if (inputEl) inputEl.value = '';
+          await this.refreshOverview();
+          this.renderChannelsManagement();
+          this.showToast(`已将 ${newSender} 加入 ${ch.label} 白名单`, 'ok');
+        } catch (err) {
+          this.showToast(err instanceof Error ? err.message : String(err), 'err');
+        }
+        return;
+      }
+
       const wxQrBtn = (ev.target as HTMLElement).closest<HTMLButtonElement>(
         '[data-launch-weixin-qr]',
       );
@@ -1305,9 +1372,22 @@ class KiminoConsoleApp {
         const allowlistTags =
           ch.allowedSenderIds.length > 0
             ? ch.allowedSenderIds
-                .map((id) => `<span class="badge neutral mono">${escapeHtml(id)}</span>`)
+                .map(
+                  (id) => `
+                  <span class="badge neutral mono" style="display:inline-flex;align-items:center;gap:6px;">
+                    ${escapeHtml(id)}
+                    <button
+                      type="button"
+                      class="ghost-btn"
+                      style="padding:0 4px;line-height:1;font-size:0.75rem;"
+                      title="吊销此账号白名单权限"
+                      data-revoke-channel="${escapeHtml(ch.configKey)}"
+                      data-revoke-sender="${escapeHtml(id)}"
+                    >✕</button>
+                  </span>`,
+                )
                 .join(' ')
-            : `<span class="card-sub">尚未添加白名单账号（可通过上方 6 位配对码核销自动写入）</span>`;
+            : `<span class="card-sub">尚未添加白名单账号（可通过上方 6 位配对码核销或下方输入框添加）</span>`;
 
         return `
           <div class="card">
@@ -1331,6 +1411,19 @@ class KiminoConsoleApp {
             <div>
               <div class="card-sub" style="margin-bottom:6px;">授权白名单 (allowedSenderIds)：</div>
               <div style="display:flex;flex-wrap:wrap;gap:6px;">${allowlistTags}</div>
+              <div class="form-row mt-sm">
+                <input
+                  type="text"
+                  id="allowlist-add-input-${escapeHtml(ch.configKey)}"
+                  placeholder="手动输入允许的 Sender ID..."
+                  autocomplete="off"
+                />
+                <button
+                  type="button"
+                  class="small-btn"
+                  data-add-allowlist-channel="${escapeHtml(ch.configKey)}"
+                >+ 添加</button>
+              </div>
             </div>
             ${
               ch.id === 'weixin-official'
@@ -1518,6 +1611,8 @@ class KiminoConsoleApp {
 
     document.getElementById('worker-delegate-form')?.addEventListener('submit', async (ev) => {
       ev.preventDefault();
+      const formEl = ev.currentTarget as HTMLFormElement | null;
+      const submitBtn = formEl?.querySelector<HTMLButtonElement>('button[type="submit"]') ?? null;
       const projVal =
         (document.getElementById('worker-project-select') as HTMLSelectElement | null)?.value ??
         '__scratch__';
@@ -1536,6 +1631,7 @@ class KiminoConsoleApp {
       const instruction = instrEl?.value.trim() ?? '';
       if (!title || !instruction) return;
 
+      if (submitBtn) submitBtn.disabled = true;
       try {
         await apiFetch('/api/workers/delegate', {
           method: 'POST',
@@ -1544,15 +1640,18 @@ class KiminoConsoleApp {
             instruction,
             driver,
             policy,
+            async: true,
             ...(projVal === '__scratch__' ? { adHocScratch: true } : { projectId: projVal }),
           },
         });
         if (titleEl) titleEl.value = '';
         if (instrEl) instrEl.value = '';
-        this.showToast('外部编码任务已成功创建并派发至独立工作树', 'ok');
+        this.showToast('外部编码任务已非阻塞派发至独立工作树（通过 SSE 实时追踪进度）', 'ok');
         await this.loadApprovalsAndWorkers();
       } catch (err) {
         this.showToast(err instanceof Error ? err.message : String(err), 'err');
+      } finally {
+        if (submitBtn) submitBtn.disabled = false;
       }
     });
 
@@ -1564,13 +1663,39 @@ class KiminoConsoleApp {
       const token = btn.dataset.approvalToken;
       if (!action || !taskId) return;
 
+      btn.disabled = true;
       try {
         if (action === 'plan-approve' || action === 'plan-cancel') {
           await apiFetch(`/api/workers/tasks/${encodeURIComponent(taskId)}/plan-decision`, {
             method: 'POST',
             body: {
               decision: action === 'plan-approve' ? 'approve' : 'cancel',
+              async: true,
               ...(token ? { approvalToken: token } : {}),
+            },
+          });
+        } else if (
+          action === 'high-risk-approve' ||
+          action === 'high-risk-revise' ||
+          action === 'high-risk-cancel'
+        ) {
+          const replyInput = document.getElementById(
+            `worker-reply-${taskId}`,
+          ) as HTMLInputElement | null;
+          const msg = replyInput?.value.trim() ?? '';
+          const decision =
+            action === 'high-risk-approve'
+              ? 'approve'
+              : action === 'high-risk-revise'
+                ? 'revise'
+                : 'cancel';
+          await apiFetch(`/api/workers/tasks/${encodeURIComponent(taskId)}/reply`, {
+            method: 'POST',
+            body: {
+              decision,
+              async: true,
+              ...(token ? { approvalToken: token } : {}),
+              ...(msg ? { message: msg } : {}),
             },
           });
         } else if (action === 'reply') {
@@ -1584,7 +1709,7 @@ class KiminoConsoleApp {
           }
           await apiFetch(`/api/workers/tasks/${encodeURIComponent(taskId)}/reply`, {
             method: 'POST',
-            body: { message: msg },
+            body: { message: msg, async: true },
           });
         } else if (action === 'merge') {
           await apiFetch(`/api/workers/tasks/${encodeURIComponent(taskId)}/merge`, {
@@ -1611,6 +1736,8 @@ class KiminoConsoleApp {
         await this.loadApprovalsAndWorkers();
       } catch (err) {
         this.showToast(err instanceof Error ? err.message : String(err), 'err');
+      } finally {
+        btn.disabled = false;
       }
     });
   }
@@ -1728,8 +1855,46 @@ class KiminoConsoleApp {
             </div>`
           : '';
 
-        const questionBlock =
-          t.state === 'awaiting_user_input' || t.pendingQuestion
+        const isHighRiskGate =
+          t.state === 'awaiting_user_input' && Boolean(t.pendingApprovalToken);
+        const questionBlock = isHighRiskGate
+          ? `<div class="list-item-card mt-sm" style="border-color:var(--danger);">
+              <div>
+                <span class="badge danger">⚠️ 高危操作需人工确认</span>
+                <strong style="margin-left:6px;">${escapeHtml(t.pendingQuestion ?? '外部编码代理申请执行高危操作')}</strong>
+              </div>
+              <div class="form-row mt-sm">
+                <input
+                  type="text"
+                  id="worker-reply-${escapeHtml(t.id)}"
+                  placeholder="可选补充说明（如拒绝时引导代理改走的安全方案）..."
+                />
+              </div>
+              <div class="item-actions mt-sm">
+                <button
+                  type="button"
+                  class="primary-btn"
+                  data-worker-action="high-risk-approve"
+                  data-task-id="${escapeHtml(t.id)}"
+                  data-approval-token="${escapeHtml(t.pendingApprovalToken ?? '')}"
+                >✓ 批准高危操作</button>
+                <button
+                  type="button"
+                  class="secondary-btn"
+                  data-worker-action="high-risk-revise"
+                  data-task-id="${escapeHtml(t.id)}"
+                  data-approval-token="${escapeHtml(t.pendingApprovalToken ?? '')}"
+                >✎ 拒绝并改走安全方案</button>
+                <button
+                  type="button"
+                  class="danger-btn"
+                  data-worker-action="high-risk-cancel"
+                  data-task-id="${escapeHtml(t.id)}"
+                  data-approval-token="${escapeHtml(t.pendingApprovalToken ?? '')}"
+                >✕ 终止任务</button>
+              </div>
+            </div>`
+          : t.state === 'awaiting_user_input' || t.pendingQuestion
             ? `<div class="form-row mt-sm">
                 <input type="text" id="worker-reply-${escapeHtml(t.id)}" placeholder="回复代理提问: ${escapeHtml(t.pendingQuestion ?? '')}" />
                 <button type="button" class="primary-btn" data-worker-action="reply" data-task-id="${escapeHtml(t.id)}">发送答复</button>

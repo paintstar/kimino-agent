@@ -124,10 +124,15 @@ export function savePersistedAllowlistEntry(
   channel: ChannelId,
   senderId: string,
 ): PersistedAllowlistMap {
+  const normalizedChannel = normalizeChannelId(channel);
+  const trimmedSender = senderId.trim();
   const current = loadPersistedAllowlist(allowlistFilePath);
-  const existing = new Set(current[channel] ?? []);
-  existing.add(senderId);
-  current[channel] = Array.from(existing);
+  if (!trimmedSender) {
+    return current;
+  }
+  const existing = new Set(current[normalizedChannel] ?? []);
+  existing.add(trimmedSender);
+  current[normalizedChannel] = Array.from(existing);
 
   fs.mkdirSync(path.dirname(allowlistFilePath), { recursive: true, mode: 0o700 });
   const tmpPath = `${allowlistFilePath}.${process.pid}.${Date.now()}.tmp`;
@@ -136,6 +141,53 @@ export function savePersistedAllowlistEntry(
     mode: 0o600,
   });
   fs.renameSync(tmpPath, allowlistFilePath);
+  return current;
+}
+
+/**
+ * Prunes any sender IDs not present in `retainedSenderIds` from `paired-allowlist.json`
+ * for `channel` (including normalizing any legacy alias keys for that channel).
+ */
+export function prunePersistedAllowlistForChannel(
+  allowlistFilePath: string,
+  channel: ChannelId,
+  retainedSenderIds: Iterable<string>,
+): PersistedAllowlistMap {
+  if (!fs.existsSync(allowlistFilePath)) {
+    return {};
+  }
+  const targetChannel = normalizeChannelId(channel);
+  const retainedSet = new Set(
+    Array.from(retainedSenderIds, (id) => id.trim()).filter((id) => id.length > 0),
+  );
+  const current = loadPersistedAllowlist(allowlistFilePath);
+  let mutated = false;
+
+  for (const [rawKey, list] of Object.entries(current)) {
+    if (normalizeChannelId(rawKey) !== targetChannel || !Array.isArray(list)) {
+      continue;
+    }
+    const filtered = list.filter((id) => retainedSet.has(id));
+    if (filtered.length !== list.length || rawKey !== targetChannel) {
+      mutated = true;
+      delete current[rawKey];
+      if (filtered.length > 0) {
+        const merged = new Set([...(current[targetChannel] ?? []), ...filtered]);
+        current[targetChannel] = Array.from(merged);
+      }
+    }
+  }
+
+  if (mutated) {
+    fs.mkdirSync(path.dirname(allowlistFilePath), { recursive: true, mode: 0o700 });
+    const tmpPath = `${allowlistFilePath}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmpPath, `${JSON.stringify(current, null, 2)}\n`, {
+      encoding: 'utf8',
+      mode: 0o600,
+    });
+    fs.renameSync(tmpPath, allowlistFilePath);
+  }
+
   return current;
 }
 

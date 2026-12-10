@@ -244,7 +244,19 @@
 
             <div class="divider"></div>
             <h4 class="section-mini-title">🎙️ 向量检索 (Embedding) · 语音转写 (Speech) · 免打扰时段</h4>
-            <div class="form-grid-4" id="aux-ai-config-box"></div>
+            <div class="form-grid-4" id="aux-ai-config-box">
+              <label class="field">
+                <span>夜间免打扰时段 (attention.quietHours)</span>
+                <div class="secret-input-group">
+                  <label class="clear-check-label" title="开启或关闭夜间免打扰时段 (attention.quietHours.enabled)">
+                    <input type="checkbox" id="cfg-quiet-enabled" checked />启用
+                  </label>
+                  <input type="text" id="cfg-quiet-start" value="00:30" style="width:84px" />
+                  <span>~</span>
+                  <input type="text" id="cfg-quiet-end" value="08:30" style="width:84px" />
+                </div>
+              </label>
+            </div>
           </div>
         </section>
 

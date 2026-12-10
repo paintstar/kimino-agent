@@ -31,6 +31,8 @@ export interface WebUiPluginOptions {
   weixinQrHandler?: WeixinQrHandler;
   /** Optional transport override passed to standalone `WeixinLoginController`. */
   weixinTransport?: WeixinOfficialTransport;
+  /** Optional explicit path to `sessions/paired-allowlist.json` for IM allowlist sync. */
+  allowlistFilePath?: string;
   /** Optional environment dictionary override for secret inspection/updates in isolated tests. */
   liveEnv?: NodeJS.ProcessEnv;
 }

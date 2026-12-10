@@ -371,6 +371,10 @@ describe('KiminoDaemon Full-Stack 17-Plugin E2E Integration (Pairing, ACG Radar,
         const lastMsg = msgs[msgs.length - 1];
         const hasToolResult = lastMsg?.role === 'tool';
         const latestUserText = findLatestUserMessage(msgs);
+        const rawUserUtterance = latestUserText.replace(
+          /^<runtime_context>[\s\S]*?<\/runtime_context>\s*/,
+          '',
+        );
 
         llmCalls.push({
           slot: ctx.slot,
@@ -460,7 +464,7 @@ describe('KiminoDaemon Full-Stack 17-Plugin E2E Integration (Pairing, ACG Radar,
           };
         }
 
-        if (latestUserText.includes('待办')) {
+        if (rawUserUtterance.includes('待办')) {
           return {
             text: '',
             toolCalls: [
@@ -478,7 +482,7 @@ describe('KiminoDaemon Full-Stack 17-Plugin E2E Integration (Pairing, ACG Radar,
           };
         }
 
-        if (latestUserText.includes('派发') && latestUserText.includes('health')) {
+        if (rawUserUtterance.includes('派发') && rawUserUtterance.includes('health')) {
           return {
             text: '',
             toolCalls: [

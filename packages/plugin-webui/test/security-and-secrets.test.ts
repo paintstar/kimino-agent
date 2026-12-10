@@ -687,4 +687,167 @@ describe('@kimino/plugin-webui Security Defenses, Secrets Vault & Config Hot-Rel
       'https://www.bilibili.com/video/BV1xx411c7mD',
     );
   });
+
+  it('synchronizes IM allowlist additions & revocations across config.yaml, paired-allowlist.json, and live memory (P1-7), and toggles quietHours.enabled while preserving ${*_BASE_URL:-} placeholders (P2-1)', async () => {
+    const ws = createWorkspace();
+    const runtimeDir = path.join(ws.rootDir, 'runtime');
+    const allowlistPath = path.join(runtimeDir, 'sessions', 'paired-allowlist.json');
+
+    fs.writeFileSync(
+      ws.configPath,
+      [
+        '# Stage 3 P1-7 & P2-1 regression test',
+        'paths:',
+        `  vaultDir: ${JSON.stringify(path.join(ws.rootDir, 'vault'))}`,
+        `  runtimeDir: ${JSON.stringify(runtimeDir)}`,
+        `  dbPath: ${JSON.stringify(path.join(runtimeDir, 'kimino.db'))}`,
+        `  statePath: ${JSON.stringify(path.join(runtimeDir, 'state.json'))}`,
+        `  sessionsDir: ${JSON.stringify(path.join(runtimeDir, 'sessions'))}`,
+        'llm:',
+        '  slots:',
+        '    chat:',
+        '      provider: "anthropic"',
+        '      model: "claude-sonnet-4-5"',
+        '      apiKeyEnv: "ANTHROPIC_API_KEY"',
+        '      baseUrl: "${ANTHROPIC_BASE_URL:-}"',
+        '    fast:',
+        '      provider: "google"',
+        '      model: "gemini-2.5-flash"',
+        '      apiKeyEnv: "GEMINI_API_KEY"',
+        '      baseUrl: "${GEMINI_BASE_URL:-}"',
+        'attention:',
+        '  quietHours:',
+        '    enabled: true',
+        '    start: "00:30"',
+        '    end: "08:30"',
+        'channels:',
+        '  feishu:',
+        '    enabled: true',
+        '    allowedSenderIds: []',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const isolatedEnv: NodeJS.ProcessEnv = {};
+    const host = new KiminoHost({
+      configOptions: { configPath: ws.configPath, envPath: ws.envPath, env: isolatedEnv },
+    });
+    activeHosts.push(host);
+    await host.start();
+    await host.registerPlugin(WebUiPlugin, { port: 0, liveEnv: isolatedEnv });
+
+    const baseUrl = host.ctx.get(KIMINO_WEBUI_SERVICE)!.getBaseUrl();
+    const csrfHeaders = {
+      'Content-Type': 'application/json',
+      'X-Kimino-Csrf': '1',
+    };
+
+    // Verify P2-1 checkbox control `#cfg-quiet-enabled` exists in both index.html and compiled app.js
+    const htmlText = await (await fetch(`${baseUrl}/`)).text();
+    const appJsText = await (await fetch(`${baseUrl}/app.js`)).text();
+    expect(htmlText).toContain('id="cfg-quiet-enabled"');
+    expect(appJsText).toContain('cfg-quiet-enabled');
+
+    // 1. P1-7: Approve two Feishu pairing codes via WebUI -> synced to BOTH paired-allowlist.json and config.yaml
+    const chKeep = host.channels.issuePairingChallenge('feishu', 'ou_feishu_keep');
+    const chRemove = host.channels.issuePairingChallenge('feishu', 'ou_feishu_revoke_me');
+
+    for (const ch of [chKeep, chRemove]) {
+      const res = await fetch(`${baseUrl}/api/channels/approve-pairing`, {
+        method: 'POST',
+        headers: csrfHeaders,
+        body: JSON.stringify({ channel: 'feishu', code: ch.code }),
+      });
+      expect(res.status).toBe(200);
+    }
+
+    expect(host.channels.isSenderAllowed('feishu', 'ou_feishu_keep')).toBe(true);
+    expect(host.channels.isSenderAllowed('feishu', 'ou_feishu_revoke_me')).toBe(true);
+    expect(fs.existsSync(allowlistPath)).toBe(true);
+    const persistedAfterPair = JSON.parse(fs.readFileSync(allowlistPath, 'utf8')) as {
+      feishu?: string[];
+    };
+    expect(persistedAfterPair.feishu).toEqual(
+      expect.arrayContaining(['ou_feishu_keep', 'ou_feishu_revoke_me']),
+    );
+
+    // 2. P1-7: Remove `ou_feishu_revoke_me` via WebUI PATCH /api/config -> immediately prunes paired-allowlist.json
+    //    AND immediately revokes in-memory `host.channels.isSenderAllowed`!
+    const revokeRes = await fetch(`${baseUrl}/api/config`, {
+      method: 'PATCH',
+      headers: csrfHeaders,
+      body: JSON.stringify({
+        channels: {
+          feishu: {
+            allowedSenderIds: ['ou_feishu_keep'],
+          },
+        },
+      }),
+    });
+    expect(revokeRes.status).toBe(200);
+    expect(host.channels.isSenderAllowed('feishu', 'ou_feishu_revoke_me')).toBe(false);
+    expect(host.channels.isSenderAllowed('feishu', 'ou_feishu_keep')).toBe(true);
+
+    const persistedAfterRevoke = JSON.parse(fs.readFileSync(allowlistPath, 'utf8')) as {
+      feishu?: string[];
+    };
+    expect(persistedAfterRevoke.feishu).toEqual(['ou_feishu_keep']);
+    expect(fs.readFileSync(ws.configPath, 'utf8')).not.toContain('ou_feishu_revoke_me');
+
+    // 3. P2-1: WebUI saving LLM slots with empty `baseUrl: ""` + toggling `attention.quietHours.enabled = false`
+    //    updates quietHours.enabled while preserving `${ANTHROPIC_BASE_URL:-}` & `${GEMINI_BASE_URL:-}` in config.yaml!
+    const quietAndSlotsRes = await fetch(`${baseUrl}/api/config`, {
+      method: 'PATCH',
+      headers: csrfHeaders,
+      body: JSON.stringify({
+        llm: {
+          slots: {
+            chat: {
+              provider: 'anthropic',
+              model: 'claude-sonnet-4-5',
+              apiKeyEnv: 'ANTHROPIC_API_KEY',
+              baseUrl: '',
+              temperature: 0.5,
+              maxTokens: 4096,
+            },
+            fast: {
+              provider: 'google',
+              model: 'gemini-2.5-flash',
+              apiKeyEnv: 'GEMINI_API_KEY',
+              baseUrl: '',
+              temperature: 0.2,
+              maxTokens: 1024,
+            },
+          },
+        },
+        attention: {
+          quietHours: {
+            enabled: false,
+            start: '01:00',
+            end: '07:30',
+          },
+        },
+      }),
+    });
+    expect(quietAndSlotsRes.status).toBe(200);
+    expect(host.config.attention.quietHours).toEqual({
+      enabled: false,
+      start: '01:00',
+      end: '07:30',
+    });
+
+    const rawYamlAfter = fs.readFileSync(ws.configPath, 'utf8');
+    expect(rawYamlAfter).toContain('${ANTHROPIC_BASE_URL:-}');
+    expect(rawYamlAfter).toContain('${GEMINI_BASE_URL:-}');
+
+    const overviewAfter = (await (await fetch(`${baseUrl}/api/overview`)).json()) as {
+      soul: { quietHours: { enabled: boolean; start: string; end: string } };
+    };
+    expect(overviewAfter.soul.quietHours).toEqual({
+      enabled: false,
+      start: '01:00',
+      end: '07:30',
+    });
+  });
 });

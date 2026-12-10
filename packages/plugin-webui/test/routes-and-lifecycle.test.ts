@@ -38,7 +38,8 @@ import type {
   WeixinQrPollResult,
 } from '@kimino/channel-weixin-official';
 import SoulPlugin from '@kimino/soul';
-import AcgRadarPlugin from '@kimino/sub-acg-radar';
+import LocalStoragePlugin from '@kimino/storage-local';
+import AcgRadarPlugin, { KIMINO_ACG_RADAR_SERVICE } from '@kimino/sub-acg-radar';
 import BillingSubscriptionPlugin from '@kimino/sub-billing';
 import WebUiPlugin, { KIMINO_WEBUI_SERVICE } from '../src/index.js';
 
@@ -149,7 +150,10 @@ class InMemoryTodoService extends Service implements TodoService {
     if (filter?.statuses && filter.statuses.length > 0) {
       all = all.filter((t) => filter.statuses!.includes(t.status));
     }
-    return all.slice(0, filter?.limit ?? 50).map((t) => structuredClone(t));
+    if (filter?.limit !== undefined && filter.limit > 0) {
+      all = all.slice(0, filter.limit);
+    }
+    return all.map((t) => structuredClone(t));
   }
 
   async update(id: string, patch: UpdateTodoInput): Promise<TodoTask> {
@@ -879,5 +883,804 @@ describe('@kimino/plugin-webui Full-Stack Business Routes, Neutrality & Active S
     expect(countTimers()).toBe(baselineTimers);
 
     await host.stop();
+  });
+
+  it('resolves Feishu-bound tickets from WebUI (P0-3), prevents keep/discard 403 state tearing on expired tickets, enforces P0-5 Fail-Closed high-risk worker gate, and re-mints stale plan/merge tickets (P1-6)', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kimino-webui-p03-p05-p16-'));
+    tempDirs.push(tmp);
+    const runtimeDir = path.join(tmp, 'runtime');
+    const vaultDir = path.join(tmp, 'vault');
+    const configPath = path.join(tmp, 'config.yaml');
+    const envPath = path.join(tmp, '.env');
+    fs.writeFileSync(
+      configPath,
+      [
+        'paths:',
+        `  vaultDir: ${JSON.stringify(vaultDir)}`,
+        `  runtimeDir: ${JSON.stringify(runtimeDir)}`,
+        `  dbPath: ${JSON.stringify(path.join(runtimeDir, 'kimino.db'))}`,
+        `  statePath: ${JSON.stringify(path.join(runtimeDir, 'state.json'))}`,
+        `  sessionsDir: ${JSON.stringify(path.join(runtimeDir, 'sessions'))}`,
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    let clockMs = Date.parse('2026-12-10T09:00:00.000Z');
+    const host = new KiminoHost({
+      configOptions: { configPath, envPath, env: {} },
+      approvalOptions: {
+        now: () => new Date(clockMs),
+      },
+    });
+    activeHosts.push(host);
+    await host.start();
+
+    // Faithful worker bridge exercising ApprovalRequiredError gates, P0-5 Fail-Closed high-risk gate, and async methods
+    const receivedDriverInputs: string[] = [];
+    const deferredTurns: Array<() => void> = [];
+
+    class GateEnforcingAsyncWorkerService extends Service implements WorkerBridgeService {
+      readonly tasks = new Map<string, WorkerTaskSnapshot>();
+      private readonly listeners = new Set<(e: WorkerProgressEvent) => void>();
+
+      constructor(ctx: Context) {
+        super(ctx, KIMINO_SERVICES.WORKERS);
+      }
+
+      registerDriver(): () => void {
+        return () => undefined;
+      }
+
+      unregisterDriver(): boolean {
+        return false;
+      }
+
+      async listProjects(): Promise<WorkerProjectDescriptor[]> {
+        return [];
+      }
+
+      seedTask(snap: WorkerTaskSnapshot): void {
+        this.tasks.set(snap.id, structuredClone(snap));
+      }
+
+      emit(ev: WorkerProgressEvent): void {
+        this.ctx.emit('kimino/worker-progress', ev);
+        for (const l of this.listeners) {
+          l(ev);
+        }
+      }
+
+      async delegateTask(request: WorkerDelegateRequest): Promise<WorkerTaskSnapshot> {
+        const snap = this.createPlanningTask(request);
+        return this.finishPlanReady(snap.id);
+      }
+
+      async delegateTaskAsync(request: WorkerDelegateRequest): Promise<WorkerTaskSnapshot> {
+        const snap = this.createPlanningTask(request);
+        deferredTurns.push(() => {
+          this.finishPlanReady(snap.id);
+        });
+        return structuredClone(snap);
+      }
+
+      private createPlanningTask(request: WorkerDelegateRequest): WorkerTaskSnapshot {
+        const now = new Date(clockMs).toISOString();
+        const taskId = `wrk_gate_${this.tasks.size + 1}`;
+        const snap: WorkerTaskSnapshot = {
+          id: taskId,
+          projectId: request.projectId ?? null,
+          driver: request.driver ?? 'agy',
+          state: 'planning',
+          policy: request.policy ?? 'two_touch',
+          title: request.title,
+          instruction: request.instruction,
+          baseRepoPath: '/tmp/repo',
+          worktreePath: `/tmp/worktrees/${taskId}`,
+          branchName: `kimino/${taskId}`,
+          remoteSessionId: null,
+          planSummary: null,
+          diffSummary: null,
+          pendingApprovalToken: null,
+          pendingQuestion: null,
+          errorMessage: null,
+          createdAt: now,
+          updatedAt: now,
+        };
+        this.tasks.set(taskId, snap);
+        return snap;
+      }
+
+      private finishPlanReady(taskId: string): WorkerTaskSnapshot {
+        const t = this.tasks.get(taskId)!;
+        const ticket = this.ctx.get(KIMINO_SERVICES.APPROVAL)!.createTicket({
+          actionType: 'worker_plan',
+          summary: `Plan ready for ${t.title}`,
+          payload: { taskId },
+          boundChannel: 'feishu',
+          boundSenderId: 'ou_feishu_initiator_01',
+        });
+        t.state = 'awaiting_plan_approval';
+        t.planSummary = '1. Safe worktree implementation';
+        t.pendingApprovalToken = ticket.token;
+        this.emit({
+          type: 'plan_ready',
+          taskId,
+          driver: t.driver,
+          planSummary: t.planSummary,
+          approvalToken: ticket.token,
+          timestamp: new Date(clockMs).toISOString(),
+        });
+        return structuredClone(t);
+      }
+
+      async getTask(taskId: string): Promise<WorkerTaskSnapshot | null> {
+        const t = this.tasks.get(taskId);
+        return t ? structuredClone(t) : null;
+      }
+
+      async listTasks(): Promise<WorkerTaskSnapshot[]> {
+        return Array.from(this.tasks.values(), (t) => structuredClone(t));
+      }
+
+      async submitPlanDecision(input: {
+        taskId: string;
+        decision: 'approve' | 'revise' | 'cancel';
+        feedback?: string;
+        approvalToken?: string;
+      }): Promise<WorkerTaskSnapshot> {
+        const t = this.tasks.get(input.taskId)!;
+        const approvalSvc = this.ctx.get(KIMINO_SERVICES.APPROVAL)!;
+        if (input.approvalToken) {
+          if (input.decision === 'approve') {
+            const consumed = approvalSvc.consumeApprovedTicket(input.approvalToken, 'worker_plan');
+            if (consumed.payload.taskId !== input.taskId) {
+              throw new Error('Mismatched plan ticket taskId');
+            }
+          } else {
+            const found = approvalSvc.getTicket(input.approvalToken);
+            if (!found) {
+              throw new Error('Plan ticket not found');
+            }
+          }
+        }
+        t.state = input.decision === 'cancel' ? 'cancelled' : 'running';
+        t.pendingApprovalToken = null;
+        return structuredClone(t);
+      }
+
+      async submitPlanDecisionAsync(input: {
+        taskId: string;
+        decision: 'approve' | 'revise' | 'cancel';
+        feedback?: string;
+        approvalToken?: string;
+      }): Promise<WorkerTaskSnapshot> {
+        const immediate = await this.submitPlanDecision(input);
+        if (input.decision === 'approve') {
+          deferredTurns.push(() => {
+            const t = this.tasks.get(input.taskId)!;
+            t.state = 'awaiting_merge';
+            this.emit({
+              type: 'state_changed',
+              taskId: t.id,
+              driver: t.driver,
+              previousState: 'running',
+              state: 'awaiting_merge',
+              timestamp: new Date(clockMs).toISOString(),
+            });
+          });
+        }
+        return immediate;
+      }
+
+      async replyToWorker(payload: WorkerUserReplyPayload): Promise<WorkerTaskSnapshot> {
+        const t = this.tasks.get(payload.taskId)!;
+        const approvalSvc = this.ctx.get(KIMINO_SERVICES.APPROVAL)!;
+        const tk = payload.approvalToken
+          ? approvalSvc.getTicket(payload.approvalToken)
+          : t.pendingApprovalToken
+            ? approvalSvc.getTicket(t.pendingApprovalToken)
+            : undefined;
+
+        if (tk && tk.actionType === 'worker_high_risk') {
+          const preApproved =
+            payload.decision === undefined &&
+            Boolean(payload.approvalToken) &&
+            tk.status === 'approved';
+          if (payload.decision === 'approve' || preApproved) {
+            const consumed = approvalSvc.consumeApprovedTicket(tk.token, 'worker_high_risk');
+            if (consumed.selectedOptionKey && consumed.selectedOptionKey !== 'approve') {
+              throw new Error('Ticket option does not authorize high-risk operation');
+            }
+            receivedDriverInputs.push(payload.message ?? 'Approved: proceed with the operation.');
+          } else if (payload.decision === 'cancel') {
+            if (tk.status === 'pending') {
+              approvalSvc.resolveByCallback({
+                token: tk.token,
+                decision: 'reject',
+                selectedOptionKey: 'cancel',
+                channel: 'cli',
+                senderId: 'cli-local',
+              });
+            }
+            t.state = 'cancelled';
+            t.pendingApprovalToken = null;
+            return structuredClone(t);
+          } else {
+            // P0-5 Fail-Closed: missing decision or revise denies high-risk execution!
+            if (tk.status === 'pending') {
+              approvalSvc.resolveByCallback({
+                token: tk.token,
+                decision: 'reject',
+                selectedOptionKey: 'revise',
+                channel: 'cli',
+                senderId: 'cli-local',
+                ...(payload.message ? { note: payload.message } : {}),
+              });
+            }
+            receivedDriverInputs.push(
+              `User DENIED high-risk operation (decision: reject / deny). ${payload.message ?? ''}`.trim(),
+            );
+          }
+        } else {
+          receivedDriverInputs.push(payload.message ?? '');
+        }
+
+        t.state = 'running';
+        t.pendingApprovalToken = null;
+        t.pendingQuestion = null;
+        return structuredClone(t);
+      }
+
+      async replyToWorkerAsync(payload: WorkerUserReplyPayload): Promise<WorkerTaskSnapshot> {
+        const snap = await this.replyToWorker(payload);
+        if (snap.state === 'running') {
+          deferredTurns.push(() => {
+            const t = this.tasks.get(payload.taskId)!;
+            t.state = 'completed';
+            this.emit({
+              type: 'completed',
+              taskId: t.id,
+              driver: t.driver,
+              summary: 'Completed after reply',
+              timestamp: new Date(clockMs).toISOString(),
+            });
+          });
+        }
+        return snap;
+      }
+
+      async mergeWorktree(input: {
+        taskId: string;
+        approvalToken: string;
+      }): Promise<WorkerTaskSnapshot> {
+        const approvalSvc = this.ctx.get(KIMINO_SERVICES.APPROVAL)!;
+        const consumed = approvalSvc.consumeApprovedTicket(input.approvalToken, 'worker_merge');
+        if (consumed.payload.taskId !== input.taskId) {
+          throw new Error('Ticket taskId mismatch');
+        }
+        const t = this.tasks.get(input.taskId)!;
+        t.state = 'completed';
+        t.pendingApprovalToken = null;
+        return structuredClone(t);
+      }
+
+      async keepWorktreeBranch(taskId: string): Promise<WorkerTaskSnapshot> {
+        const t = this.tasks.get(taskId)!;
+        t.state = 'completed';
+        t.pendingApprovalToken = null;
+        return structuredClone(t);
+      }
+
+      async discardWorktree(taskId: string): Promise<WorkerTaskSnapshot> {
+        const t = this.tasks.get(taskId)!;
+        t.state = 'cancelled';
+        t.pendingApprovalToken = null;
+        return structuredClone(t);
+      }
+
+      subscribeEvents(listener: (event: WorkerProgressEvent) => void): () => void {
+        this.listeners.add(listener);
+        return () => this.listeners.delete(listener);
+      }
+    }
+
+    const workerSvc = new GateEnforcingAsyncWorkerService(host.ctx);
+    await host.registerPlugin(WebUiPlugin, { port: 0 });
+    const baseUrl = host.ctx.get(KIMINO_WEBUI_SERVICE)!.getBaseUrl();
+    const csrfHeaders = {
+      'Content-Type': 'application/json',
+      'X-Kimino-Csrf': '1',
+    };
+
+    // Verify compiled client bundle includes the 3 explicit P0-5 high-risk action buttons
+    const appJsText = await (await fetch(`${baseUrl}/app.js`)).text();
+    expect(appJsText).toContain('high-risk-approve');
+    expect(appJsText).toContain('high-risk-revise');
+    expect(appJsText).toContain('high-risk-cancel');
+    expect(appJsText).toContain('批准高危操作');
+    expect(appJsText).toContain('拒绝并改走安全方案');
+
+    // 1. P0-3: Ticket created by external Feishu user (`boundSenderId: 'ou_feishu_user_99'`)
+    //    is resolved smoothly with HTTP 200 via WebUI (`channel: 'webui', senderId: 'webui-local'`)
+    const feishuMailTicket = host.approval.createTicket({
+      actionType: 'mail_send',
+      summary: '飞书发起的外发邮件审批',
+      payload: { accountId: 'primary', to: ['team@example.com'], subject: 'Weekly' },
+      boundChannel: 'feishu',
+      boundSenderId: 'ou_feishu_user_99',
+    });
+
+    const resolveFeishuRes = await fetch(
+      `${baseUrl}/api/approvals/${encodeURIComponent(feishuMailTicket.token)}/resolve`,
+      {
+        method: 'POST',
+        headers: csrfHeaders,
+        body: JSON.stringify({ selectedOptionKey: 'approve' }),
+      },
+    );
+    expect(resolveFeishuRes.status).toBe(200);
+    const resolvedTicketSnap = host.approval.getTicket(feishuMailTicket.token)!;
+    expect(resolvedTicketSnap.status).toBe('approved');
+    expect(resolvedTicketSnap.resolvedByChannel).toBe('webui');
+    expect(resolvedTicketSnap.resolvedBySenderId).toBe('webui-local');
+
+    // 2. P0-3: `keep` and `discard` with an ALREADY-EXPIRED `pendingApprovalToken` MUST return 200 OK
+    //    with zero trailing 403 error and zero state tearing!
+    const shortLivedKeepTicket = host.approval.createTicket({
+      actionType: 'worker_merge',
+      summary: 'Short-lived Feishu merge ticket (keep test)',
+      payload: { taskId: 'wrk_expired_keep' },
+      boundChannel: 'feishu',
+      boundSenderId: 'ou_feishu_user_99',
+      ttlSeconds: 5,
+    });
+    const shortLivedDiscardTicket = host.approval.createTicket({
+      actionType: 'worker_merge',
+      summary: 'Short-lived Feishu merge ticket (discard test)',
+      payload: { taskId: 'wrk_expired_discard' },
+      boundChannel: 'feishu',
+      boundSenderId: 'ou_feishu_user_99',
+      ttlSeconds: 5,
+    });
+    const nowIso = new Date(clockMs).toISOString();
+    workerSvc.seedTask({
+      id: 'wrk_expired_keep',
+      projectId: 'core-repo',
+      driver: 'agy',
+      state: 'awaiting_merge',
+      policy: 'two_touch',
+      title: 'Keep with expired ticket',
+      instruction: 'Test keep',
+      baseRepoPath: '/tmp/repo',
+      worktreePath: '/tmp/wt/keep',
+      branchName: 'kimino/wrk_expired_keep',
+      remoteSessionId: null,
+      planSummary: null,
+      diffSummary: null,
+      pendingApprovalToken: shortLivedKeepTicket.token,
+      pendingQuestion: null,
+      errorMessage: null,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    });
+    workerSvc.seedTask({
+      id: 'wrk_expired_discard',
+      projectId: 'core-repo',
+      driver: 'agy',
+      state: 'awaiting_merge',
+      policy: 'two_touch',
+      title: 'Discard with expired ticket',
+      instruction: 'Test discard',
+      baseRepoPath: '/tmp/repo',
+      worktreePath: '/tmp/wt/discard',
+      branchName: 'kimino/wrk_expired_discard',
+      remoteSessionId: null,
+      planSummary: null,
+      diffSummary: null,
+      pendingApprovalToken: shortLivedDiscardTicket.token,
+      pendingQuestion: null,
+      errorMessage: null,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    });
+
+    // Advance clock past TTL so both tickets expire!
+    clockMs += 10_000;
+    expect(host.approval.getTicket(shortLivedKeepTicket.token)?.status).toBe('expired');
+    expect(host.approval.getTicket(shortLivedDiscardTicket.token)?.status).toBe('expired');
+
+    const keepExpiredRes = await fetch(`${baseUrl}/api/workers/tasks/wrk_expired_keep/keep`, {
+      method: 'POST',
+      headers: csrfHeaders,
+      body: '{}',
+    });
+    expect(keepExpiredRes.status).toBe(200);
+    expect(((await keepExpiredRes.json()) as { task: WorkerTaskSnapshot }).task.state).toBe(
+      'completed',
+    );
+
+    const discardExpiredRes = await fetch(
+      `${baseUrl}/api/workers/tasks/wrk_expired_discard/discard`,
+      {
+        method: 'POST',
+        headers: csrfHeaders,
+        body: '{}',
+      },
+    );
+    expect(discardExpiredRes.status).toBe(200);
+    expect(((await discardExpiredRes.json()) as { task: WorkerTaskSnapshot }).task.state).toBe(
+      'cancelled',
+    );
+
+    // 3. P0-5: High-risk worker ticket Fail-Closed when `/reply` omits `decision: 'approve'`,
+    //    and succeeds ONLY when `decision: 'approve'` is explicitly submitted!
+    const highRiskDenyTicket = host.approval.createTicket({
+      actionType: 'worker_high_risk',
+      summary: 'Execute destructive migration script',
+      payload: { taskId: 'wrk_hr_deny' },
+      boundChannel: 'feishu',
+      boundSenderId: 'ou_feishu_user_99',
+    });
+    workerSvc.seedTask({
+      id: 'wrk_hr_deny',
+      projectId: 'core-repo',
+      driver: 'codex',
+      state: 'awaiting_user_input',
+      policy: 'two_touch',
+      title: 'High-risk deny test',
+      instruction: 'Migrate schema',
+      baseRepoPath: '/tmp/repo',
+      worktreePath: '/tmp/wt/hr_deny',
+      branchName: 'kimino/wrk_hr_deny',
+      remoteSessionId: null,
+      planSummary: null,
+      diffSummary: null,
+      pendingApprovalToken: highRiskDenyTicket.token,
+      pendingQuestion: 'rm -rf dist && force push?',
+      errorMessage: null,
+      createdAt: new Date(clockMs).toISOString(),
+      updatedAt: new Date(clockMs).toISOString(),
+    });
+
+    // Omit `decision: 'approve'` -> MUST reject ticket and send DENIED to driver!
+    const implicitReplyRes = await fetch(`${baseUrl}/api/workers/tasks/wrk_hr_deny/reply`, {
+      method: 'POST',
+      headers: csrfHeaders,
+      body: JSON.stringify({ message: '随便回复一句话但未显式点击批准' }),
+    });
+    expect(implicitReplyRes.status).toBe(200);
+    expect(host.approval.getTicket(highRiskDenyTicket.token)?.status).toBe('rejected');
+    expect(receivedDriverInputs[receivedDriverInputs.length - 1]).toContain(
+      'User DENIED high-risk operation',
+    );
+
+    // Now test explicit `decision: 'approve'` -> ticket is approved by `webui-local` and consumed!
+    const highRiskAllowTicket = host.approval.createTicket({
+      actionType: 'worker_high_risk',
+      summary: 'Run approved sandbox database seed',
+      payload: { taskId: 'wrk_hr_allow' },
+      boundChannel: 'feishu',
+      boundSenderId: 'ou_feishu_user_99',
+    });
+    workerSvc.seedTask({
+      id: 'wrk_hr_allow',
+      projectId: 'core-repo',
+      driver: 'codex',
+      state: 'awaiting_user_input',
+      policy: 'two_touch',
+      title: 'High-risk allow test',
+      instruction: 'Seed database',
+      baseRepoPath: '/tmp/repo',
+      worktreePath: '/tmp/wt/hr_allow',
+      branchName: 'kimino/wrk_hr_allow',
+      remoteSessionId: null,
+      planSummary: null,
+      diffSummary: null,
+      pendingApprovalToken: highRiskAllowTicket.token,
+      pendingQuestion: 'Run sandbox seed script?',
+      errorMessage: null,
+      createdAt: new Date(clockMs).toISOString(),
+      updatedAt: new Date(clockMs).toISOString(),
+    });
+
+    const explicitApproveRes = await fetch(`${baseUrl}/api/workers/tasks/wrk_hr_allow/reply`, {
+      method: 'POST',
+      headers: csrfHeaders,
+      body: JSON.stringify({
+        decision: 'approve',
+        approvalToken: highRiskAllowTicket.token,
+      }),
+    });
+    expect(explicitApproveRes.status).toBe(200);
+    const consumedHr = host.approval.getTicket(highRiskAllowTicket.token)!;
+    expect(consumedHr.status).toBe('consumed');
+    expect(consumedHr.resolvedByChannel).toBe('webui');
+    expect(consumedHr.resolvedBySenderId).toBe('webui-local');
+    expect(receivedDriverInputs[receivedDriverInputs.length - 1]).toBe(
+      'Approved: proceed with the operation.',
+    );
+
+    // 4. P1-6: Stale / expired `worker_plan` and `worker_merge` tickets on valid tasks are automatically
+    //    re-minted and consumed in authenticated WebUI requests, while forged tokens still return 403!
+    const stalePlanTicket = host.approval.createTicket({
+      actionType: 'worker_plan',
+      summary: 'Stale plan ticket',
+      payload: { taskId: 'wrk_stale_flow' },
+      ttlSeconds: 5,
+    });
+    workerSvc.seedTask({
+      id: 'wrk_stale_flow',
+      projectId: 'core-repo',
+      driver: 'agy',
+      state: 'awaiting_plan_approval',
+      policy: 'two_touch',
+      title: 'Stale ticket recovery task',
+      instruction: 'Recover from expired tickets',
+      baseRepoPath: '/tmp/repo',
+      worktreePath: '/tmp/wt/stale',
+      branchName: 'kimino/wrk_stale_flow',
+      remoteSessionId: null,
+      planSummary: '1. Plan',
+      diffSummary: null,
+      pendingApprovalToken: stalePlanTicket.token,
+      pendingQuestion: null,
+      errorMessage: null,
+      createdAt: new Date(clockMs).toISOString(),
+      updatedAt: new Date(clockMs).toISOString(),
+    });
+
+    clockMs += 10_000;
+    expect(host.approval.getTicket(stalePlanTicket.token)?.status).toBe('expired');
+
+    const stalePlanApproveRes = await fetch(
+      `${baseUrl}/api/workers/tasks/wrk_stale_flow/plan-decision`,
+      {
+        method: 'POST',
+        headers: csrfHeaders,
+        body: JSON.stringify({
+          decision: 'approve',
+          approvalToken: stalePlanTicket.token,
+        }),
+      },
+    );
+    expect(stalePlanApproveRes.status).toBe(200);
+    expect(((await stalePlanApproveRes.json()) as { task: WorkerTaskSnapshot }).task.state).toBe(
+      'running',
+    );
+
+    // Now transition task to `awaiting_merge` with an expired `worker_merge` ticket
+    const staleMergeTicket = host.approval.createTicket({
+      actionType: 'worker_merge',
+      summary: 'Stale merge ticket',
+      payload: { taskId: 'wrk_stale_flow' },
+      ttlSeconds: 5,
+    });
+    const staleMergeTask = (await workerSvc.getTask('wrk_stale_flow'))!;
+    workerSvc.seedTask({
+      ...staleMergeTask,
+      state: 'awaiting_merge',
+      pendingApprovalToken: staleMergeTicket.token,
+    });
+
+    clockMs += 10_000;
+    expect(host.approval.getTicket(staleMergeTicket.token)?.status).toBe('expired');
+
+    // Forged unrelated token MUST STILL be rejected with 403!
+    const forgedMergeRes = await fetch(`${baseUrl}/api/workers/tasks/wrk_stale_flow/merge`, {
+      method: 'POST',
+      headers: csrfHeaders,
+      body: JSON.stringify({
+        approvalToken: 'apr_forged_bogus_token_999',
+        resolveTicketInWebUi: true,
+      }),
+    });
+    expect(forgedMergeRes.status).toBe(403);
+
+    // WebUI admin approving merge with the task's expired token re-mints & merges cleanly (200)!
+    const staleMergeRes = await fetch(`${baseUrl}/api/workers/tasks/wrk_stale_flow/merge`, {
+      method: 'POST',
+      headers: csrfHeaders,
+      body: JSON.stringify({
+        approvalToken: staleMergeTicket.token,
+        resolveTicketInWebUi: true,
+      }),
+    });
+    expect(staleMergeRes.status).toBe(200);
+    expect(((await staleMergeRes.json()) as { task: WorkerTaskSnapshot }).task.state).toBe(
+      'completed',
+    );
+
+    // 5. P2-2: Non-blocking `async: true` worker delegation & plan-decision returns HTTP 202 immediately
+    //    before background driver turn completes!
+    const asyncDelRes = await fetch(`${baseUrl}/api/workers/delegate`, {
+      method: 'POST',
+      headers: csrfHeaders,
+      body: JSON.stringify({
+        projectId: 'core-repo',
+        driver: 'agy',
+        title: 'Async non-blocking task',
+        instruction: 'Verify HTTP 202 immediate return',
+        async: true,
+      }),
+    });
+    expect(asyncDelRes.status).toBe(202);
+    const asyncDelJson = (await asyncDelRes.json()) as {
+      ok: boolean;
+      async: boolean;
+      task: WorkerTaskSnapshot;
+    };
+    expect(asyncDelJson.ok).toBe(true);
+    expect(asyncDelJson.async).toBe(true);
+    // Returned immediately in `planning` state while deferred turn has not executed yet!
+    expect(asyncDelJson.task.state).toBe('planning');
+    expect(deferredTurns.length).toBe(1);
+
+    // Release background planning turn -> transitions to `awaiting_plan_approval`
+    deferredTurns.shift()!();
+    const afterBgPlan = await workerSvc.getTask(asyncDelJson.task.id);
+    expect(afterBgPlan?.state).toBe('awaiting_plan_approval');
+
+    // Non-blocking `async: true` plan-decision returns HTTP 202 immediately in `running` state
+    const asyncPlanRes = await fetch(
+      `${baseUrl}/api/workers/tasks/${asyncDelJson.task.id}/plan-decision`,
+      {
+        method: 'POST',
+        headers: csrfHeaders,
+        body: JSON.stringify({
+          decision: 'approve',
+          approvalToken: afterBgPlan!.pendingApprovalToken,
+          async: true,
+        }),
+      },
+    );
+    expect(asyncPlanRes.status).toBe(202);
+    const asyncPlanJson = (await asyncPlanRes.json()) as {
+      async: boolean;
+      task: WorkerTaskSnapshot;
+    };
+    expect(asyncPlanJson.async).toBe(true);
+    expect(asyncPlanJson.task.state).toBe('running');
+    expect(deferredTurns.length).toBe(1);
+    deferredTurns.shift()!();
+    expect((await workerSvc.getTask(asyncDelJson.task.id))?.state).toBe('awaiting_merge');
+  });
+
+  it('restores SQLite-persisted pending approvals across host restarts (P1-6) and decouples GET /api/overview full counts from 50/30 preview slices (P2-4)', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kimino-webui-restart-p24-'));
+    tempDirs.push(tmp);
+    const vaultDir = path.join(tmp, 'vault');
+    const runtimeDir = path.join(tmp, 'runtime');
+    const dbPath = path.join(runtimeDir, 'kimino.db');
+    const configPath = path.join(tmp, 'config.yaml');
+    const envPath = path.join(tmp, '.env');
+
+    fs.writeFileSync(
+      configPath,
+      [
+        'paths:',
+        `  vaultDir: ${JSON.stringify(vaultDir)}`,
+        `  runtimeDir: ${JSON.stringify(runtimeDir)}`,
+        `  dbPath: ${JSON.stringify(dbPath)}`,
+        `  statePath: ${JSON.stringify(path.join(runtimeDir, 'state.json'))}`,
+        `  sessionsDir: ${JSON.stringify(path.join(runtimeDir, 'sessions'))}`,
+        'embedding:',
+        '  mode: "local_only"',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    // Phase 1: Boot Host #1 with LocalStoragePlugin, create a Feishu-bound ticket + 65 Todos + 36 ACG events, then stop!
+    const host1 = new KiminoHost({
+      configOptions: { configPath, envPath, env: {} },
+    });
+    await host1.start();
+    await host1.registerPlugin(LocalStoragePlugin, {
+      watch: false,
+      reindexOnStart: false,
+      renderTodoViewOnStart: false,
+    });
+    await host1.registerPlugin(AcgRadarPlugin, {
+      enableSchedules: false,
+      renderViewOnStart: false,
+    });
+
+    const persistedTicket = host1.approval.createTicket({
+      actionType: 'mail_delete',
+      summary: '重启前由飞书发起的邮件删除待决票据',
+      payload: { mailId: 'mail_persist_01' },
+      boundChannel: 'feishu',
+      boundSenderId: 'ou_feishu_restart_owner',
+      ttlSeconds: 3600,
+    });
+
+    const todoSvc1 = host1.ctx.get(KIMINO_SERVICES.TODO)!;
+    for (let i = 1; i <= 65; i += 1) {
+      const created = await todoSvc1.create({
+        title: `Bulk Todo #${i}`,
+        priority: i % 2 === 0 ? 'P1' : 'P2',
+      });
+      if (i <= 5) {
+        await todoSvc1.complete(created.id);
+      }
+    }
+
+    const acgSvc1 = host1.ctx.get(KIMINO_ACG_RADAR_SERVICE)!;
+    const bulkAcgItems = Array.from({ length: 36 }, (_, idx) => ({
+      guid: `acg_bulk_guid_${idx + 1}`,
+      game: 'wuthering_waves' as const,
+      title: `《鸣潮》福利动态 #${idx + 1}`,
+      content: `兑换码：WUWACODE${String(idx + 1).padStart(4, '0')}`,
+      rawSource: 'acg:wuthering_waves:test',
+    }));
+    await acgSvc1.ingestItems(bulkAcgItems);
+
+    await host1.stop();
+
+    // Phase 2: Boot fresh Host #2 against the same SQLite database and mount WebUiPlugin!
+    const host2 = new KiminoHost({
+      configOptions: { configPath, envPath, env: {} },
+    });
+    activeHosts.push(host2);
+    await host2.start();
+    await host2.registerPlugin(LocalStoragePlugin, {
+      watch: false,
+      reindexOnStart: false,
+      renderTodoViewOnStart: false,
+    });
+    await host2.registerPlugin(AcgRadarPlugin, {
+      enableSchedules: false,
+      renderViewOnStart: false,
+    });
+    await host2.registerPlugin(WebUiPlugin, { port: 0 });
+
+    const baseUrl2 = host2.ctx.get(KIMINO_WEBUI_SERVICE)!.getBaseUrl();
+
+    // 1. Verify P2-4: `GET /api/overview` reports TRUE full counts (> 50 todos, > 30 ACG events)
+    //    while keeping preview slices bounded at 50 and 30!
+    //    Note: AcgRadarPlugin automatically creates 1 P0 redemption-reminder Todo per code event (36 Todos),
+    //    so total Todos in SQLite = 65 manual + 36 ACG = 101 (96 open, 5 done)!
+    const overviewRes = await fetch(`${baseUrl2}/api/overview`);
+    expect(overviewRes.status).toBe(200);
+    const overviewJson = (await overviewRes.json()) as {
+      pendingApprovals: Array<{ token: string }>;
+      recentTodos: unknown[];
+      recentAcgEvents: unknown[];
+      stats: {
+        todos: { total: number; open: number; done: number };
+        acg: { totalEvents: number; codesCount: number };
+      };
+    };
+    expect(overviewJson.stats.todos).toEqual({
+      total: 101,
+      open: 96,
+      done: 5,
+    });
+    expect(overviewJson.recentTodos).toHaveLength(50);
+    expect(overviewJson.stats.acg).toEqual({
+      totalEvents: 36,
+      codesCount: 36,
+    });
+    expect(overviewJson.recentAcgEvents).toHaveLength(30);
+
+    // 2. Verify P1-6 + P0-3: Pending approval ticket survived restart in SQLite and resolves cleanly with 200 in WebUI!
+    expect(overviewJson.pendingApprovals.some((t) => t.token === persistedTicket.token)).toBe(
+      true,
+    );
+
+    const resolveAfterRestart = await fetch(
+      `${baseUrl2}/api/approvals/${encodeURIComponent(persistedTicket.token)}/resolve`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Kimino-Csrf': '1',
+        },
+        body: JSON.stringify({ selectedOptionKey: 'approve' }),
+      },
+    );
+    expect(resolveAfterRestart.status).toBe(200);
+    expect(host2.approval.getTicket(persistedTicket.token)?.status).toBe('approved');
   });
 });

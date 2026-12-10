@@ -451,8 +451,9 @@ describe('KiminoDaemon + WebUiPlugin Zero-Restart Hot-Reload Full-Stack E2E', ()
     const chatCall = capturedLlmCalls[capturedLlmCalls.length - 1]!;
     expect(chatCall.apiKey).toBe('sk-e2e-zero-restart-key-20261210');
     expect(chatCall.model).toBe('gpt-5.4-hot-verified');
-    // ContextAssembler Layer-3 volatile tail immediately reflects the new `soul.displayName` (`星野幕僚`)!
-    expect(chatCall.systemTexts.join('\n')).toContain('星野幕僚 像素状态');
+    // ContextAssembler Layer-3 volatile tail (`<runtime_context>` on final user turn) immediately reflects
+    // the new `soul.displayName` (`星野幕僚`) while keeping `system` prefix 100% static for KV-cache hits!
+    expect(chatCall.userTexts.join('\n')).toContain('星野幕僚 像素状态');
     // EmbeddingService ALSO hot-reloaded `OPENAI_API_KEY` + `${OPENAI_BASE_URL}` during archival memory recall!
     expect(capturedEmbeddingHttpCalls.length).toBeGreaterThanOrEqual(1);
     expect(capturedEmbeddingHttpCalls[0]).toEqual({
