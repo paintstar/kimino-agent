@@ -270,3 +270,9 @@ workers:
       verifyCommands:
         - "pnpm typecheck"
         - "pnpm test"
+
+# 15. Local Web Console (@kimino/plugin-webui)
+webui:
+  enabled: true
+  host: "127.0.0.1"
+  port: 3210

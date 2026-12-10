@@ -181,6 +181,9 @@ importers:
       '@kimino/pim-mail-imap':
         specifier: workspace:*
         version: link:../pim/pim-mail-imap
+      '@kimino/plugin-webui':
+        specifier: workspace:*
+        version: link:../plugin-webui
       '@kimino/soul':
         specifier: workspace:*
         version: link:../soul
@@ -344,6 +347,49 @@ importers:
       '@types/nodemailer':
         specifier: ^8.0.2
         version: 8.0.2
+      typescript:
+        specifier: ^5.9.3
+        version: 5.9.3
+      vitest:
+        specifier: ^4.1.12
+        version: 4.1.12(@opentelemetry/api@1.10.0)(@types/node@24.19.4)(jsdom@31.0.1)(vite@8.4.2(@types/node@24.19.4)(yaml@2.9.1))
+
+  packages/plugin-webui:
+    dependencies:
+      '@kimino/channel-weixin-official':
+        specifier: workspace:*
+        version: link:../channels/channel-weixin-official
+      '@kimino/core':
+        specifier: workspace:*
+        version: link:../core
+      '@kimino/soul':
+        specifier: workspace:*
+        version: link:../soul
+      '@kimino/storage-local':
+        specifier: workspace:*
+        version: link:../storage-local
+      '@kimino/sub-acg-radar':
+        specifier: workspace:*
+        version: link:../subscriptions/sub-acg-radar
+      '@kimino/sub-billing':
+        specifier: workspace:*
+        version: link:../subscriptions/sub-billing
+      '@kimino/sub-feeds':
+        specifier: workspace:*
+        version: link:../subscriptions/sub-feeds
+      cordis:
+        specifier: ^4.0.0-rc.15
+        version: 4.0.0-rc.15
+      yaml:
+        specifier: ^2.9.1
+        version: 2.9.1
+      zod:
+        specifier: ^4.6.7
+        version: 4.6.7
+    devDependencies:
+      '@types/node':
+        specifier: ^24.19.4
+        version: 24.19.4
       typescript:
         specifier: ^5.9.3
         version: 5.9.3

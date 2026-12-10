@@ -35,6 +35,7 @@
     "@kimino/core": "workspace:*",
     "@kimino/pim-cal-caldav": "workspace:*",
     "@kimino/pim-mail-imap": "workspace:*",
+    "@kimino/plugin-webui": "workspace:*",
     "@kimino/soul": "workspace:*",
     "@kimino/storage-local": "workspace:*",
     "@kimino/sub-acg-radar": "workspace:*",

@@ -75,6 +75,8 @@ export function normalizeChannelId(raw: string): ChannelId {
       return 'qq-official';
     case 'cli':
       return 'cli';
+    case 'webui':
+      return 'webui';
     default:
       return cleaned;
   }
@@ -82,7 +84,7 @@ export function normalizeChannelId(raw: string): ChannelId {
 
 export function isOfficialImChannel(
   channel: ChannelId,
-): channel is Exclude<BuiltinChannelId, 'cli'> {
+): channel is Exclude<BuiltinChannelId, 'cli' | 'webui'> {
   return (
     channel === 'feishu' ||
     channel === 'telegram' ||
@@ -137,7 +139,7 @@ export function savePersistedAllowlistEntry(
   return current;
 }
 
-const CHANNEL_YAML_KEY_MAP: Record<Exclude<BuiltinChannelId, 'cli'>, string> = {
+const CHANNEL_YAML_KEY_MAP: Record<Exclude<BuiltinChannelId, 'cli' | 'webui'>, string> = {
   feishu: 'feishu',
   telegram: 'telegram',
   'weixin-official': 'weixinOfficial',

@@ -1,3 +1,4 @@
+import type { KiminoConfig } from '../config/schema.js';
 import type { EmbeddingService, LLMRouterService, SpeechService } from './ai.js';
 import type { ApprovalServiceContract, ApprovalTicket } from './approval.js';
 import type { ChannelRegistryService, InboundChannelMessage } from './channels.js';
@@ -65,6 +66,7 @@ declare module 'cordis' {
      * deterministically clean up resources on unload.
      */
     dispose(): void | Promise<void>;
+    'kimino/config-reloaded'(config: KiminoConfig): void;
     'kimino/health-changed'(record: PluginHealthRecord): void;
     'kimino/inbound-message'(message: InboundChannelMessage): void | Promise<void>;
     'kimino/approval-created'(ticket: ApprovalTicket): void;

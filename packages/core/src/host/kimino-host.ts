@@ -51,8 +51,8 @@ export interface ManagedPluginHandle<T = unknown> {
  */
 export class KiminoHost {
   readonly ctx: Context;
-  readonly config: KiminoConfig;
 
+  private readonly initialConfig: KiminoConfig;
   private readonly options: KiminoHostOptions;
   private readonly coreFibers: Fiber<unknown>[] = [];
   private readonly pluginFibers = new Map<string, Fiber<unknown>>();
@@ -61,9 +61,13 @@ export class KiminoHost {
 
   constructor(options: KiminoHostOptions = {}) {
     this.options = options;
-    this.config = options.config ?? loadKiminoConfig(options.configOptions);
+    this.initialConfig = options.config ?? loadKiminoConfig(options.configOptions);
     this.ctx = new Context();
     this.installRootHooks();
+  }
+
+  get config(): KiminoConfig {
+    return this.ctx.get(KIMINO_SERVICES.CONFIG)?.get() ?? this.initialConfig;
   }
 
   get isStarted(): boolean {
@@ -103,7 +107,11 @@ export class KiminoHost {
       return;
     }
 
-    const configFiber = this.ctx.use(KiminoConfigServiceImpl, this.config);
+    const configFiber = this.ctx.use(KiminoConfigServiceImpl, {
+      config: this.initialConfig,
+      hasExplicitInMemoryConfig: this.options.config !== undefined,
+      ...(this.options.configOptions ? { loadOptions: this.options.configOptions } : {}),
+    });
     this.coreFibers.push(configFiber);
     await configFiber;
 

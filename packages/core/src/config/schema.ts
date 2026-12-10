@@ -441,6 +441,12 @@ export const WorkersConfigSchema = z.object({
   projects: z.array(WorkerProjectConfigSchema).default([]),
 });
 
+export const WebUiConfigSchema = z.object({
+  enabled: z.boolean().default(true),
+  host: z.string().default('127.0.0.1'),
+  port: z.number().int().min(1).max(65535).default(3210),
+});
+
 export const KiminoConfigSchema = z.object({
   timezone: z.string().default('Asia/Shanghai'),
   locale: z.string().default('zh-CN'),
@@ -617,6 +623,11 @@ export const KiminoConfigSchema = z.object({
       cc: { enabled: true, command: 'claude', useSdk: true },
     },
     projects: [],
+  }),
+  webui: WebUiConfigSchema.default({
+    enabled: true,
+    host: '127.0.0.1',
+    port: 3210,
   }),
 });
 

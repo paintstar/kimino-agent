@@ -31,7 +31,11 @@ export class DefaultChannelRegistryService
     this.seedAllowlistsFromConfig();
 
     ctx.effect(() => {
+      const disposeConfigListener = ctx.on('kimino/config-reloaded', () => {
+        this.seedAllowlistsFromConfig();
+      });
       return () => {
+        disposeConfigListener();
         this.adapters.clear();
         this.allowlists.clear();
         this.pairingChallenges.clear();
@@ -77,7 +81,7 @@ export class DefaultChannelRegistryService
   }
 
   isSenderAllowed(channel: ChannelId, senderId: string): boolean {
-    if (channel === 'cli') {
+    if (channel === 'cli' || channel === 'webui') {
       return true;
     }
     const adapter = this.adapters.get(channel);

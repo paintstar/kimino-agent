@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { Context, Service } from 'cordis';
 import dotenv from 'dotenv';
-import { parse as parseYaml } from 'yaml';
+import { isMap, isScalar, parse as parseYaml, parseDocument, type Document } from 'yaml';
 import type { KiminoConfigService } from '../contracts/common.js';
 import { KIMINO_SERVICES } from '../contracts/cordis.js';
 import {
@@ -230,18 +230,253 @@ export function loadKiminoConfig(options: LoadKiminoConfigOptions = {}): KiminoC
   return expandConfigPaths(validated, homeDir);
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function applyYamlPatchNode(
+  doc: Document,
+  pathSegments: readonly string[],
+  patchObj: Record<string, unknown>,
+): void {
+  for (const [key, value] of Object.entries(patchObj)) {
+    if (value === undefined) {
+      continue;
+    }
+    const nextPath = [...pathSegments, key];
+    if (isPlainObject(value)) {
+      const existingNode = doc.getIn(nextPath, true);
+      if (Object.keys(value).length === 0) {
+        if (!isMap(existingNode)) {
+          doc.setIn(nextPath, {});
+        }
+      } else {
+        if (existingNode !== undefined && existingNode !== null && !isMap(existingNode)) {
+          doc.setIn(nextPath, {});
+        }
+        applyYamlPatchNode(doc, nextPath, value);
+      }
+    } else {
+      const existingNode = doc.getIn(nextPath, true);
+      if (
+        isScalar(existingNode) &&
+        !Array.isArray(value) &&
+        value !== null &&
+        typeof existingNode.value === typeof value
+      ) {
+        existingNode.value = value;
+      } else {
+        doc.setIn(nextPath, value);
+      }
+    }
+  }
+}
+
+/**
+ * Applies a deep partial object patch onto a YAML string via `yaml.parseDocument`,
+ * preserving existing comments, blank lines, and unmodified `${ENV_VAR}` placeholders.
+ */
+export function applyYamlDocumentPatch(
+  rawYaml: string,
+  patch: Record<string, unknown>,
+): string {
+  const doc = parseDocument(rawYaml) as Document;
+  if (doc.errors.length > 0) {
+    throw doc.errors[0]!;
+  }
+  if (!doc.contents || !isMap(doc.contents)) {
+    doc.contents = doc.createNode({});
+  }
+  applyYamlPatchNode(doc, [], patch);
+  return doc.toString();
+}
+
+export interface KiminoConfigServiceOptions {
+  config?: KiminoConfig;
+  configPath?: string;
+  envPath?: string;
+  loadOptions?: LoadKiminoConfigOptions;
+  hasExplicitInMemoryConfig?: boolean;
+}
+
+function isKiminoConfigInstance(
+  input: KiminoConfig | KiminoConfigServiceOptions,
+): input is KiminoConfig {
+  return (
+    typeof input === 'object' &&
+    input !== null &&
+    'paths' in input &&
+    'llm' in input &&
+    'soul' in input &&
+    'channels' in input
+  );
+}
+
 /**
  * Cordis `Service` registering `kimino.config`.
  */
 export class KiminoConfigServiceImpl extends Service implements KiminoConfigService {
-  readonly current: KiminoConfig;
+  private _current: KiminoConfig;
+  private readonly configPath?: string;
+  private readonly envPath?: string;
+  private readonly loadOptions?: LoadKiminoConfigOptions;
 
-  constructor(ctx: Context, config: KiminoConfig) {
+  constructor(ctx: Context, configOrOptions: KiminoConfig | KiminoConfigServiceOptions) {
     super(ctx, KIMINO_SERVICES.CONFIG);
-    this.current = config;
+
+    if (isKiminoConfigInstance(configOrOptions)) {
+      this._current = configOrOptions;
+      return;
+    }
+
+    const loadOptions = configOrOptions.loadOptions;
+    this.loadOptions = loadOptions;
+    const homeDir = loadOptions?.homeDir ?? os.homedir();
+    const hasInMemorySource =
+      Boolean(configOrOptions.hasExplicitInMemoryConfig) ||
+      loadOptions?.configObject !== undefined ||
+      loadOptions?.rawYaml !== undefined;
+
+    const explicitConfigPath = configOrOptions.configPath ?? loadOptions?.configPath;
+    if (explicitConfigPath) {
+      this.configPath = path.resolve(expandHomePath(explicitConfigPath, homeDir));
+    } else if (!hasInMemorySource) {
+      this.configPath = path.resolve(expandHomePath('~/.kimino/config.yaml', homeDir));
+    }
+
+    const explicitEnvPath = configOrOptions.envPath ?? loadOptions?.envPath;
+    if (explicitEnvPath) {
+      this.envPath = path.resolve(expandHomePath(explicitEnvPath, homeDir));
+    } else if (this.configPath) {
+      this.envPath = explicitConfigPath
+        ? path.join(path.dirname(this.configPath), '.env')
+        : path.resolve(expandHomePath('~/.kimino/.env', homeDir));
+    }
+
+    this._current =
+      configOrOptions.config ??
+      loadKiminoConfig({
+        ...loadOptions,
+        ...(this.configPath ? { configPath: this.configPath } : {}),
+        ...(this.envPath ? { envPath: this.envPath } : {}),
+      });
+  }
+
+  get current(): KiminoConfig {
+    return this._current;
   }
 
   get(): KiminoConfig {
-    return this.current;
+    return this._current;
+  }
+
+  getConfigPath(): string | undefined {
+    return this.configPath;
+  }
+
+  getEnvPath(): string | undefined {
+    return this.envPath;
+  }
+
+  reload(overrideEnv?: Record<string, string | undefined>): KiminoConfig {
+    const effectiveEnv = this.buildEffectiveEnv(overrideEnv);
+    let nextConfig: KiminoConfig;
+
+    if (this.configPath) {
+      nextConfig = loadKiminoConfig({
+        ...this.loadOptions,
+        configObject: undefined,
+        rawYaml: undefined,
+        configPath: this.configPath,
+        allowMissingConfigFile: this.loadOptions?.allowMissingConfigFile ?? true,
+        ...(this.envPath ? { envPath: this.envPath } : {}),
+        ...(effectiveEnv ? { env: effectiveEnv } : {}),
+      });
+    } else if (this.loadOptions) {
+      nextConfig = loadKiminoConfig({
+        ...this.loadOptions,
+        ...(this.envPath ? { envPath: this.envPath } : {}),
+        ...(effectiveEnv ? { env: effectiveEnv } : {}),
+      });
+    } else {
+      nextConfig = this._current;
+    }
+
+    this._current = nextConfig;
+    this.ctx.emit('kimino/config-reloaded', nextConfig);
+    return nextConfig;
+  }
+
+  updateYamlPatch(patch: Record<string, unknown>): KiminoConfig {
+    if (!this.configPath) {
+      throw new Error(
+        'Cannot apply YAML patch: no configPath is associated with KiminoConfigService',
+      );
+    }
+
+    const existingYaml = fs.existsSync(this.configPath)
+      ? fs.readFileSync(this.configPath, 'utf8')
+      : '';
+    const patchedYaml = applyYamlDocumentPatch(existingYaml, patch);
+
+    const effectiveEnv = this.buildEffectiveEnv();
+    const validated = loadKiminoConfig({
+      ...this.loadOptions,
+      rawYaml: patchedYaml,
+      configObject: undefined,
+      configPath: undefined,
+      ...(this.envPath ? { envPath: this.envPath } : {}),
+      ...(effectiveEnv ? { env: effectiveEnv } : {}),
+    });
+
+    let fileMode = 0o600;
+    if (fs.existsSync(this.configPath)) {
+      try {
+        fileMode = fs.statSync(this.configPath).mode & 0o777;
+      } catch {
+        fileMode = 0o600;
+      }
+    }
+
+    fs.mkdirSync(path.dirname(this.configPath), { recursive: true });
+    const tmpPath = `${this.configPath}.${process.pid}.${Date.now()}.tmp`;
+    try {
+      fs.writeFileSync(tmpPath, patchedYaml, { encoding: 'utf8', mode: fileMode });
+      fs.renameSync(tmpPath, this.configPath);
+    } catch (err) {
+      try {
+        if (fs.existsSync(tmpPath)) {
+          fs.unlinkSync(tmpPath);
+        }
+      } catch {
+        // Ignore cleanup failure
+      }
+      throw err;
+    }
+
+    this._current = validated;
+    this.ctx.emit('kimino/config-reloaded', validated);
+    return validated;
+  }
+
+  private buildEffectiveEnv(
+    overrideEnv?: Record<string, string | undefined>,
+  ): Record<string, string | undefined> | undefined {
+    if (!overrideEnv && !this.loadOptions?.env) {
+      return undefined;
+    }
+    const base = this.loadOptions?.env ?? process.env;
+    if (!overrideEnv) {
+      return base;
+    }
+    const merged: Record<string, string | undefined> = { ...base };
+    for (const [k, v] of Object.entries(overrideEnv)) {
+      if (v === undefined) {
+        delete merged[k];
+      } else {
+        merged[k] = v;
+      }
+    }
+    return merged;
   }
 }

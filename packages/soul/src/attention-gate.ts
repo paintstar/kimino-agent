@@ -459,7 +459,7 @@ export class AttentionGateServiceImpl extends Service implements AttentionGateSe
     }
 
     for (const ch of candidatesOrder) {
-      if (ch && ch !== 'cli') {
+      if (ch && ch !== 'cli' && ch !== 'webui') {
         return ch;
       }
     }

@@ -154,18 +154,21 @@ export class ButlerLoopService extends Service {
   }
 
   async handleTurn(input: ButlerTurnInput): Promise<ButlerTurnResult> {
+    const isLocalConsole = input.channel === 'webui' || (input.channel ?? 'cli') === 'cli';
     const channel: ChannelId = input.channel ?? 'cli';
-    const senderId = input.senderId ?? 'cli-local';
-    const chatId = input.chatId ?? (channel === 'cli' ? 'cli-local' : senderId);
-    const deliverToChannel = input.deliverToChannel ?? channel !== 'cli';
+    const defaultLocalId = channel === 'webui' ? 'webui-local' : 'cli-local';
+    const senderId = input.senderId ?? defaultLocalId;
+    const chatId = input.chatId ?? (isLocalConsole ? defaultLocalId : senderId);
+    const deliverToChannel = input.deliverToChannel ?? !isLocalConsole;
     const now = input.receivedAt ? new Date(input.receivedAt) : this.nowFn();
     const safeNow = Number.isNaN(now.getTime()) ? this.nowFn() : now;
 
     // 1. Hard IM Pairing Gate (`AGENTS.md` §6.3):
     // Never invoke LLM, STT, approval tickets, or private memory for unverified external senders.
     const channels = this.ctx.get(KIMINO_SERVICES.CHANNELS);
-    const isAllowed =
-      channel === 'cli' ? true : (channels?.isSenderAllowed(channel, senderId) ?? false);
+    const isAllowed = isLocalConsole
+      ? true
+      : (channels?.isSenderAllowed(channel, senderId) ?? false);
 
     if (!isAllowed) {
       const challenge: PairingChallenge = channels

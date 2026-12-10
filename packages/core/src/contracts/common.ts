@@ -28,14 +28,18 @@ export const CHATTINESS_TIERS = [0, 1, 2, 3] as const;
 export type ChattinessTier = (typeof CHATTINESS_TIERS)[number];
 
 /**
- * Canonical IM channel identifiers (extensible for Phase 2/3 channel plugins).
+ * Canonical IM & local console channel identifiers (extensible for Phase 2/3 channel plugins).
  */
-export type BuiltinChannelId =
-  | 'feishu'
-  | 'telegram'
-  | 'weixin-official'
-  | 'qq-official'
-  | 'cli';
+export const CHANNEL_IDS = [
+  'feishu',
+  'telegram',
+  'weixin-official',
+  'qq-official',
+  'cli',
+  'webui',
+] as const;
+
+export type BuiltinChannelId = (typeof CHANNEL_IDS)[number];
 
 export type ChannelId = BuiltinChannelId | (string & {});
 
@@ -103,9 +107,13 @@ export interface PluginHealthService {
 }
 
 /**
- * `kimino.config` — Validated runtime configuration accessor service.
+ * `kimino.config` — Validated runtime configuration accessor & lossless YAML hot-reload service.
  */
 export interface KiminoConfigService {
   readonly current: KiminoConfig;
   get(): KiminoConfig;
+  getConfigPath(): string | undefined;
+  getEnvPath(): string | undefined;
+  reload(overrideEnv?: Record<string, string | undefined>): KiminoConfig;
+  updateYamlPatch(patch: Record<string, unknown>): KiminoConfig;
 }

@@ -17,6 +17,7 @@ export {
 export * from './contracts/index.js';
 export * from './config/schema.js';
 export * from './config/loader.js';
+export * from './config/env-manager.js';
 export * from './security/untrusted.js';
 export * from './approval/approval-service.js';
 export * from './host/health-service.js';
