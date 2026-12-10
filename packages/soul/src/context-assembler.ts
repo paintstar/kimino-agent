@@ -64,13 +64,15 @@ export interface ContextAssemblerOptions {
 /**
  * Explicit `ContextAssembler` (`AGENTS.md` §3).
  *
- * Zero hidden middleware prompt bloat. Strictly enforces 3-layer prompt-cache friendly ordering:
+ * Zero hidden middleware prompt bloat. Strictly separates static/semi-static `system`
+ * prefix from dynamic per-turn runtime context to guarantee 100% System Prompt KV-cache hits:
  * - Layer 1 (Static Prefix `system` message): `SOUL.md` + immutable core behavioral rules
  * - Layer 2 (Semi-Static `system` message): `USER.md` + `RELATIONSHIP.md`
- * - Layer 3 (Volatile Tail `system` message): Current local timestamp, live pixel avatar badge,
+ * - Recent N conversation turns
+ * - Layer 3 (Volatile Runtime Context prepended as `<runtime_context>...</runtime_context>`
+ *   onto the current turn's final `user` message): Current local timestamp, live pixel avatar badge,
  *   pending approvals, today's high-priority/due Todos, dynamic upcoming calendar schedule,
  *   and recalled archival memory chunks wrapped with `wrapUntrustedExternalContent`
- * - Followed by recent N conversation turns + current user turn.
  */
 export class ContextAssembler {
   private readonly ctx: Context;
@@ -185,12 +187,13 @@ export class ContextAssembler {
           ? []
           : [...rawHistory];
 
+    const runtimeWrappedUserContent = `<runtime_context>\n${volatileTail}\n</runtime_context>\n\n${input.userText}`;
+
     const messages: LLMMessage[] = [
       { role: 'system', content: staticPrefix },
       { role: 'system', content: semiStaticBlock },
-      { role: 'system', content: volatileTail },
       ...recentHistory,
-      { role: 'user', content: input.userText },
+      { role: 'user', content: runtimeWrappedUserContent },
     ];
 
     const tools = [...(input.tools ?? [])];

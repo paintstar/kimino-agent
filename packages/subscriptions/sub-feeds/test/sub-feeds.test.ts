@@ -16,7 +16,9 @@ import {
 } from '@kimino/core';
 import {
   FeedsSubscriptionPlugin,
+  FeedsSubscriptionService,
   KIMINO_FEEDS_SERVICE,
+  inject as feedsInject,
 } from '../src/index.js';
 
 function countActiveTimers(): number {
@@ -460,6 +462,11 @@ describe('@kimino/sub-feeds (FeedsSubscriptionPlugin)', () => {
         { folder: '../soul' as 'knowledge' },
       ),
     ).rejects.toThrow(/Invalid archive folder/);
+    expect(feedsInject).toEqual([KIMINO_SERVICES.CONFIG, KIMINO_SERVICES.HEALTH]);
+    expect(FeedsSubscriptionService.inject).toEqual([
+      KIMINO_SERVICES.CONFIG,
+      KIMINO_SERVICES.HEALTH,
+    ]);
 
     await host.stop();
   });

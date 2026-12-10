@@ -7,7 +7,12 @@ import {
   type ProactiveNotificationCandidate,
 } from '@kimino/core';
 import { Cron } from 'croner';
-import { formatLocalDateYmd, formatPossessiveZh, truncateText } from './utils.js';
+import {
+  formatLocalDateYmd,
+  formatPossessiveZh,
+  getLocalMinutesSinceMidnight,
+  truncateText,
+} from './utils.js';
 
 export const KIMINO_PROACTIVE_SERVICE = 'kimino.proactive' as const;
 
@@ -40,6 +45,7 @@ export interface ProactiveEngineOptions {
 export class ProactiveEngine extends Service {
   static inject = [
     KIMINO_SERVICES.CONFIG,
+    KIMINO_SERVICES.HEALTH,
     KIMINO_SERVICES.SOUL,
     KIMINO_SERVICES.ATTENTION,
   ] as const;
@@ -236,6 +242,9 @@ export class ProactiveEngine extends Service {
 
   /**
    * Triggers `SoulService.runNightlyDream` with fault isolation so daemon uptime is protected.
+   * When invoked automatically during post-midnight early morning hours (`localHour < 12`)
+   * without an explicit `targetDate`, rolls back one calendar day so yesterday's `daily/<YYYY-MM-DD>.md`
+   * episodic log is consolidated.
    */
   async triggerNightlyDream(
     targetDate?: string,
@@ -247,7 +256,7 @@ export class ProactiveEngine extends Service {
 
     try {
       const cfg = this.getConfig();
-      const dateStr = targetDate ?? formatLocalDateYmd(this.nowFn(), cfg.timezone);
+      const dateStr = this.resolveNightlyDreamTargetDate(cfg.timezone, targetDate);
       const result = await soul.runNightlyDream(dateStr);
       this.ctx.get(KIMINO_SERVICES.HEALTH)?.reportHealthy('kimino.proactive:nightly-dream');
       return result;
@@ -257,6 +266,28 @@ export class ProactiveEngine extends Service {
         ?.reportDegraded('kimino.proactive:nightly-dream', error);
       return null;
     }
+  }
+
+  private resolveNightlyDreamTargetDate(timezone: string, targetDate?: string): string {
+    const explicit = targetDate?.trim();
+    if (explicit) {
+      return explicit;
+    }
+
+    const now = this.nowFn();
+    const todayYmd = formatLocalDateYmd(now, timezone);
+    const localMinutes = getLocalMinutesSinceMidnight(now, timezone);
+    if (localMinutes < 12 * 60) {
+      const [year, month, day] = todayYmd
+        .split('-')
+        .map((part) => Number.parseInt(part, 10));
+      if (year && month && day) {
+        return new Date(Date.UTC(year, month - 1, day - 1)).toISOString().slice(0, 10);
+      }
+      return formatLocalDateYmd(new Date(now.getTime() - 12 * 3_600_000), timezone);
+    }
+
+    return todayYmd;
   }
 
   private resolveSchedulePatterns(cfg: KiminoConfig): {

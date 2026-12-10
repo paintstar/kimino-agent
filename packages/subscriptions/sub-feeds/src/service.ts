@@ -126,6 +126,8 @@ export class FeedsSubscriptionService
   extends Service
   implements FeedsSubscriptionServiceContract
 {
+  static inject = [KIMINO_SERVICES.CONFIG, KIMINO_SERVICES.HEALTH] as const;
+
   private readonly options: FeedsPluginOptions;
   private readonly nowFn: () => Date;
   private readonly repo: FeedsRepository;

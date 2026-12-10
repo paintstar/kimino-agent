@@ -19,9 +19,11 @@ import {
 } from '@kimino/core';
 import {
   AcgRadarPlugin,
+  AcgRadarService,
   KIMINO_ACG_RADAR_SERVICE,
   buildBilibiliDeepLink,
   extractRedemptionCodes,
+  inject as acgRadarInject,
   type FeedFetcher,
 } from '../src/index.js';
 
@@ -644,6 +646,8 @@ describe('@kimino/sub-acg-radar (AcgRadarPlugin)', () => {
     expect(createdTodos).toHaveLength(1);
     expect(createdTodos[0]!.dueAt).toBe('2026-12-10T04:00:00.000Z');
     expect(createdTodos[0]!.remindAt).toBe('2026-12-10T02:00:00.000Z');
+    expect(acgRadarInject).toEqual([KIMINO_SERVICES.CONFIG, KIMINO_SERVICES.HEALTH]);
+    expect(AcgRadarService.inject).toEqual([KIMINO_SERVICES.CONFIG, KIMINO_SERVICES.HEALTH]);
 
     await host.stop();
   });

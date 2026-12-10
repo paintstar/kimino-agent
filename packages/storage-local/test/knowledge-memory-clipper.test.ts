@@ -461,4 +461,64 @@ describe('KnowledgeService, Chokidar Incremental Indexing, RRF Search, Web Clipp
       await host.stop();
     }
   });
+
+  it('escapes SQLite LIKE wildcards (`_`, `%`, `\\`) in search pathPrefix so underscore prefixes never match arbitrary characters or get crowded out (P2-5)', async () => {
+    const { config } = createIsolatedConfig('kimino-like-escape-', 8);
+    const host = new KiminoHost({ config });
+    await host.start();
+
+    try {
+      await host.registerPlugin(LocalStoragePlugin, {
+        watch: false,
+        now: () => new Date('2026-12-09T12:00:00.000Z'),
+      });
+
+      const knowledge = host.ctx.get(KIMINO_SERVICES.KNOWLEDGE) as LocalKnowledgeService;
+
+      // Create 40 distraction documents under `knowledge/team-alpha/` (hyphen `-` would match unescaped `_` in SQL LIKE!)
+      // Give them denser keyword repetitions so unescaped LIKE + LIMIT would starve `knowledge/team_alpha/`
+      for (let i = 0; i < 40; i += 1) {
+        await knowledge.saveNote({
+          relativePath: `knowledge/team-alpha/doc-${String(i).padStart(2, '0')}.md`,
+          title: `星际导航棱镜规范 星际导航棱镜 #${i}`,
+          markdownBody: `星际导航棱镜 核心参数说明（team-alpha 分组文档 ${i}）：星际导航棱镜 校准阈值。`,
+        });
+      }
+
+      // Create the genuine underscore-prefixed note `knowledge/team_alpha/spec.md`
+      await knowledge.saveNote({
+        relativePath: 'knowledge/team_alpha/spec.md',
+        title: '团队下划线目录专属规范',
+        markdownBody: '本文记录 星际导航棱镜 在 team_alpha 目录下的唯一权威配置。',
+      });
+
+      // Also test `%` wildcard escaping: `knowledge/100%_verified/` vs `knowledge/1000_verified/`
+      await knowledge.saveNote({
+        relativePath: 'knowledge/1000_verified/false-positive.md',
+        title: '星际导航棱镜 1000 测试',
+        markdownBody: '星际导航棱镜 干扰项（不应被 100%_verified 前缀命中）。',
+      });
+      await knowledge.saveNote({
+        relativePath: 'knowledge/100%_verified/exact.md',
+        title: '百分百验证报告',
+        markdownBody: '星际导航棱镜 已完成 100% 验收。',
+      });
+
+      const underscoreHits = await knowledge.search('星际导航棱镜', {
+        pathPrefix: 'knowledge/team_alpha/',
+        limit: 5,
+      });
+      expect(underscoreHits.map((h) => h.relativePath)).toEqual(['knowledge/team_alpha/spec.md']);
+
+      const percentHits = await knowledge.search('星际导航棱镜', {
+        pathPrefix: 'knowledge/100%_verified/',
+        limit: 5,
+      });
+      expect(percentHits.map((h) => h.relativePath)).toEqual([
+        'knowledge/100%_verified/exact.md',
+      ]);
+    } finally {
+      await host.stop();
+    }
+  });
 });

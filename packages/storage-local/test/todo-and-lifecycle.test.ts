@@ -15,6 +15,7 @@ import {
   LocalTodoService,
   SqliteStore,
   computeNextRecurrenceIso,
+  inject as storageLocalInject,
 } from '../src/index.js';
 
 const tempDirs: string[] = [];
@@ -217,5 +218,125 @@ describe('TodoService State Machine, views/TODO.md Auto-Renderer & Cordis Zero-L
     expect(countResourcesByType('FSEventWrap')).toBe(baselineFsWatchers);
 
     await host.stop();
+  });
+
+  it('persists ApprovalTickets to SQLite approval_tickets, automatically restores unexpired tickets across host restarts, and declares explicit Cordis inject (P1-6, P2-6)', async () => {
+    expect(storageLocalInject).toContain(KIMINO_SERVICES.CONFIG);
+    expect(LocalStoragePlugin.inject).toContain(KIMINO_SERVICES.CONFIG);
+
+    const { config } = createIsolatedConfig('kimino-approval-persist-');
+    let clock = new Date('2026-12-09T10:00:00.000Z');
+
+    // Phase 1: Start first host, mount LocalStoragePlugin, and create pending / approved / short-TTL tickets
+    const host1 = new KiminoHost({
+      config,
+      approvalOptions: {
+        now: () => clock,
+        cleanupIntervalMs: 60_000,
+      },
+    });
+    await host1.start();
+
+    await host1.registerPlugin(LocalStoragePlugin, {
+      watch: false,
+      reindexOnStart: false,
+      renderTodoViewOnStart: false,
+      now: () => clock,
+    });
+
+    const pendingTicket = host1.approval.createTicket({
+      actionType: 'mail_send',
+      summary: '外发项目周报邮件',
+      payload: { accountId: 'work', draftId: 'draft_42' },
+      ttlSeconds: 3600,
+      boundChannel: 'feishu',
+      boundSenderId: 'ou_owner',
+    });
+
+    const approvedTicket = host1.approval.createTicket({
+      actionType: 'worker_merge',
+      summary: '合入 Stage 2B 修复分支',
+      payload: { taskId: 'wk_2b' },
+      ttlSeconds: 3600,
+      boundChannel: 'feishu',
+      boundSenderId: 'ou_owner',
+    });
+    host1.approval.resolveByCallback({
+      token: approvedTicket.token,
+      selectedOptionKey: 'merge',
+      channel: 'feishu',
+      senderId: 'ou_owner',
+      note: '测试通过准予合入',
+    });
+
+    const shortLivedTicket = host1.approval.createTicket({
+      actionType: 'mail_delete',
+      summary: '删除垃圾邮件',
+      payload: { mailId: 'mail_spam_1' },
+      ttlSeconds: 30,
+    });
+
+    await host1.stop();
+
+    // Phase 2: Advance clock by 2 minutes (shortLivedTicket expired; pendingTicket & approvedTicket remain valid)
+    clock = new Date('2026-12-09T10:02:00.000Z');
+
+    const host2 = new KiminoHost({
+      config,
+      approvalOptions: {
+        now: () => clock,
+        cleanupIntervalMs: 60_000,
+      },
+    });
+    await host2.start();
+
+    const storageHandle2 = await host2.registerPlugin(LocalStoragePlugin, {
+      watch: false,
+      reindexOnStart: false,
+      renderTodoViewOnStart: false,
+      now: () => clock,
+    });
+
+    try {
+      // Unexpired pending ticket is restored with full payload, options, and channel binding
+      const restoredPending = host2.approval.getTicket(pendingTicket.token);
+      expect(restoredPending).toBeDefined();
+      expect(restoredPending?.status).toBe('pending');
+      expect(restoredPending?.payload).toEqual({ accountId: 'work', draftId: 'draft_42' });
+      expect(restoredPending?.boundChannel).toBe('feishu');
+      expect(restoredPending?.boundSenderId).toBe('ou_owner');
+      expect(
+        host2.approval.listPendingTickets().some((t) => t.token === pendingTicket.token),
+      ).toBe(true);
+
+      // Unexpired approved ticket is restored and can still be physically consumed once
+      const restoredApproved = host2.approval.getTicket(approvedTicket.token);
+      expect(restoredApproved?.status).toBe('approved');
+      expect(restoredApproved?.selectedOptionKey).toBe('merge');
+      expect(restoredApproved?.resolutionNote).toBe('测试通过准予合入');
+
+      const consumed = host2.approval.consumeApprovedTicket(approvedTicket.token, 'worker_merge');
+      expect(consumed.status).toBe('consumed');
+
+      // Expired ticket was NOT resurrected into active memory and was marked expired in SQLite
+      expect(host2.approval.getTicket(shortLivedTicket.token)).toBeUndefined();
+      const store2 = host2.ctx.get(KIMINO_STORAGE_SERVICE)!;
+      const expiredRow = store2.db
+        .prepare('SELECT status FROM approval_tickets WHERE token = ?')
+        .get(shortLivedTicket.token) as { status: string } | undefined;
+      expect(expiredRow?.status).toBe('expired');
+
+      // Unloading LocalStoragePlugin detaches persistence cleanly so subsequent ticket creation does not touch closed DB
+      await storageHandle2?.dispose();
+      expect(store2.isOpen).toBe(false);
+      const memoryOnlyTicket = host2.approval.createTicket({
+        actionType: 'mail_send',
+        summary: '卸载存储后纯内存降级票据',
+        payload: { draftId: 'draft_mem' },
+      });
+      expect(host2.approval.getTicket(memoryOnlyTicket.token)?.status).toBe('pending');
+    } finally {
+      await host2.stop();
+    }
   });
 });

@@ -152,4 +152,53 @@ describe('Vault & Customizable Soul Seed Initializer + SQLite Engine', () => {
       expect(store.isOpen).toBe(false);
     }
   });
+
+  it('opens in readonly probe mode without running DDL, write PRAGMAs, or dropping chunks_vec when configured embeddingDimensions differs (P2-3)', () => {
+    const root = createTempDir('kimino-sqlite-readonly-');
+    const missingDir = path.join(root, 'never-created-dir');
+    const missingDbPath = path.join(missingDir, 'missing.db');
+
+    // Probing a non-existent DB in readonly mode fails cleanly without creating parent directories or files
+    expect(() => new SqliteStore({ dbPath: missingDbPath, readonly: true })).toThrow();
+    expect(fs.existsSync(missingDir)).toBe(false);
+
+    const dbPath = path.join(root, 'existing', 'kimino.db');
+    const rwStore = new SqliteStore({
+      dbPath,
+      embeddingDimensions: 4,
+    });
+    rwStore.db
+      .prepare('INSERT INTO chunks_vec (rowid, embedding) VALUES (?, ?)')
+      .run(toVecRowId(7), float32ToVecBuffer(new Float32Array([0, 1, 0, 0])));
+    rwStore.close();
+
+    // Open with readonly: true AND a different embeddingDimensions (1024 vs 4) -> MUST NOT drop chunks_vec!
+    const roStore = new SqliteStore({
+      dbPath,
+      embeddingDimensions: 1024,
+      readonly: true,
+    });
+
+    try {
+      expect(roStore.isReadonly).toBe(true);
+      expect(roStore.listTables()).toContain('chunks_vec');
+      expect(roStore.embeddingDimensions).toBe(4);
+      expect(roStore.ensureVectorDimensions(1024)).toBe(false);
+
+      const vecCount = roStore.db
+        .prepare('SELECT COUNT(*) AS n FROM chunks_vec')
+        .get() as { n: number };
+      expect(vecCount.n).toBe(1);
+
+      const masterSql = roStore.db
+        .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'chunks_vec'")
+        .get() as { sql: string };
+      expect(masterSql.sql).toContain('float[4]');
+
+      // Writes are physically rejected by SQLite readonly connection
+      expect(() => roStore.setMeta('probe_write', 'forbidden')).toThrow();
+    } finally {
+      roStore.close();
+    }
+  });
 });

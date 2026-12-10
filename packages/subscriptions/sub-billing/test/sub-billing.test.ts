@@ -13,7 +13,9 @@ import {
 } from '@kimino/core';
 import {
   BillingSubscriptionPlugin,
+  BillingSubscriptionService,
   KIMINO_BILLING_SERVICE,
+  inject as billingInject,
 } from '../src/index.js';
 
 function countActiveTimers(): number {
@@ -350,6 +352,11 @@ describe('@kimino/sub-billing (BillingSubscriptionPlugin)', () => {
     expect(usdBurn.baseCurrency).toBe('USD');
     expect(usdBurn.monthlyTotal).toBe(16);
     expect(usdBurn.yearlyTotal).toBe(192);
+    expect(billingInject).toEqual([KIMINO_SERVICES.CONFIG, KIMINO_SERVICES.HEALTH]);
+    expect(BillingSubscriptionService.inject).toEqual([
+      KIMINO_SERVICES.CONFIG,
+      KIMINO_SERVICES.HEALTH,
+    ]);
 
     await host.stop();
   });

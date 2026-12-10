@@ -130,6 +130,8 @@ export class BillingSubscriptionService
   extends Service
   implements BillingSubscriptionServiceContract
 {
+  static inject = [KIMINO_SERVICES.CONFIG, KIMINO_SERVICES.HEALTH] as const;
+
   private readonly options: BillingPluginOptions;
   private readonly nowFn: () => Date;
   private readonly repo: BillingRepository;

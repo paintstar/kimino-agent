@@ -14,7 +14,7 @@ import {
   type TodoService,
   type TodoTask,
 } from '@kimino/core';
-import { SoulPlugin } from '../src/index.js';
+import { KIMINO_BUTLER_SERVICE, SoulPlugin, type SoulServiceImpl } from '../src/index.js';
 
 function createTempWorkspace(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'kimino-soul-test-'));
@@ -302,5 +302,87 @@ describe('SoulService (SOUL.md write lock, dual-form visuals, state.json, Nightl
 
     // Pixel state returned cleanly to idle_gaze after dream synthesis
     expect((await soul.getRuntimeState()).pixelState).toBe('idle_gaze');
+  });
+
+  it('auto-applies SOUL.md proposals when approved via IM callback / numeric reply without double-consumption conflict on explicit WebUI apply, and purges rejected proposals (P0-4)', async () => {
+    await host.registerPlugin(SoulPlugin, {
+      homeDir: tempDir,
+      proactive: { enableSchedules: false },
+    });
+    const soul = host.ctx.get(KIMINO_SERVICES.SOUL) as SoulServiceImpl;
+    const butler = host.ctx.get(KIMINO_BUTLER_SERVICE)!;
+
+    const originalSoul = await soul.readSoulMarkdown();
+
+    // 1. Feishu card callback approval -> auto-applies SOUL.md via microtask without manual applySoulPatch
+    const feishuSoul = `${originalSoul.trimEnd()}\n\n- [Feishu Card Approved] 新增飞书卡片一键批准自动落盘约定。\n`;
+    const feishuProposal = await soul.proposeSoulPatch({
+      rationale: '飞书卡片批准自动落盘测试',
+      proposedContent: feishuSoul,
+      boundChannel: 'feishu',
+      boundSenderId: 'ou_owner_1',
+    });
+    expect(soul.hasProposal(feishuProposal.id)).toBe(true);
+
+    host.approval.resolveByCallback({
+      token: feishuProposal.approvalToken,
+      decision: 'approve',
+      channel: 'feishu',
+      senderId: 'ou_owner_1',
+    });
+
+    // Wait for queued microtask + atomic file write to complete
+    for (let i = 0; i < 40 && soul.hasProposal(feishuProposal.id); i += 1) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+
+    expect(soul.hasProposal(feishuProposal.id)).toBe(false);
+    expect(await soul.readSoulMarkdown()).toBe(feishuSoul);
+    expect(host.approval.getTicket(feishuProposal.approvalToken)?.status).toBe('consumed');
+
+    // 2. WeChat plain-text numeric reply "1" -> auto-applies SOUL.md end-to-end
+    host.channels.allowSender('weixin-official', 'wx_owner_1');
+    const wechatSoul = `${feishuSoul.trimEnd()}\n- [WeChat Numeric 1] 微信回复 1 自动落盘生效。\n`;
+    const wechatProposal = await soul.proposeSoulPatch({
+      rationale: '微信数字回复 1 自动落盘测试',
+      proposedContent: wechatSoul,
+      boundChannel: 'weixin-official',
+      boundSenderId: 'wx_owner_1',
+    });
+
+    const numTurn = await butler.handleTurn({
+      channel: 'weixin-official',
+      senderId: 'wx_owner_1',
+      chatId: 'wx_owner_1',
+      text: '1',
+      deliverToChannel: false,
+    });
+    expect(numTurn.kind).toBe('approval_resolved');
+
+    for (let i = 0; i < 40 && soul.hasProposal(wechatProposal.id); i += 1) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+
+    expect(soul.hasProposal(wechatProposal.id)).toBe(false);
+    expect(await soul.readSoulMarkdown()).toBe(wechatSoul);
+    expect(host.approval.getTicket(wechatProposal.approvalToken)?.status).toBe('consumed');
+
+    // 3. Rejecting a soul_edit ticket automatically removes the staged proposal from memory
+    const rejectedProposal = await soul.proposeSoulPatch({
+      rationale: '将被拒绝的提案',
+      proposedContent: `${wechatSoul}\n- 不应写入\n`,
+      boundChannel: 'feishu',
+      boundSenderId: 'ou_owner_1',
+    });
+    expect(soul.hasProposal(rejectedProposal.id)).toBe(true);
+
+    host.approval.resolveByCallback({
+      token: rejectedProposal.approvalToken,
+      decision: 'reject',
+      channel: 'feishu',
+      senderId: 'ou_owner_1',
+    });
+    expect(soul.hasProposal(rejectedProposal.id)).toBe(false);
+    expect(await soul.readSoulMarkdown()).toBe(wechatSoul);
   });
 });

@@ -95,6 +95,8 @@ function formatShanghaiReadable(iso: string | undefined): string {
  * (`AGENTS.md` §6.4). Zero automated repost/follow/like/comment/CAPTCHA-bypass logic.
  */
 export class AcgRadarService extends Service implements AcgRadarServiceContract {
+  static inject = [KIMINO_SERVICES.CONFIG, KIMINO_SERVICES.HEALTH] as const;
+
   private readonly options: AcgRadarPluginOptions;
   private readonly nowFn: () => Date;
   private readonly repo: AcgRadarRepository;

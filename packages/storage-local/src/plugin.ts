@@ -35,21 +35,23 @@ export interface LocalStoragePluginOptions {
 }
 
 export const PLUGIN_NAME = 'storage-local' as const;
+export const inject = [KIMINO_SERVICES.CONFIG] as const;
 
 /**
  * `LocalStoragePlugin` — `Cordis` plugin wiring:
  * - Vault & customizable soul seed initialization (strictly preserving existing `SOUL.md`)
  * - `kimino.storage` (`SqliteStore` / `LocalDatabase`: WAL + FTS5 + `sqlite-vec`)
+ * - `kimino.approval` SQLite persistence binding (`approval_tickets`)
  * - `kimino.knowledge` (`LocalKnowledgeService`: incremental chunker, `chokidar`, web clipper, RRF search)
  * - `kimino.memory` (`LocalMemoryService`: 3-tier core/daily/archival memory)
  * - `kimino.todo` (`LocalTodoService`: task state machine + `views/TODO.md` exporter)
  *
- * 100% of file watchers, debounce timers, and SQLite handles are bound to `Cordis`
+ * 100% of file watchers, debounce timers, persistence hooks, and SQLite handles are bound to `Cordis`
  * fiber effects and deterministically released on plugin unload.
  */
 export const LocalStoragePlugin = defineComponent({
   name: PLUGIN_NAME,
-  inject: [],
+  inject,
   async apply(ctx: Context, options?: LocalStoragePluginOptions): Promise<void> {
     const config = options?.config ?? ctx.get(KIMINO_SERVICES.CONFIG)?.get();
     if (!config) {
@@ -72,12 +74,43 @@ export const LocalStoragePlugin = defineComponent({
       embeddingDimensions: initialDimensions,
     });
 
-    // Registered first -> runs LAST in Cordis LIFO teardown after watcher & index queue drain
+    // Registered first -> runs LAST in Cordis LIFO teardown after watcher, persistence hook & index queue drain
     ctx.effect(() => {
       return () => {
         store.close();
       };
     }, 'storage-local:sqlite-connection');
+
+    // Attach SQLite-backed ApprovalTicket persistence and ensure unbinding runs BEFORE store.close()
+    const approvalAdapter = store.createApprovalPersistenceAdapter();
+    let attachedApprovalSvc = ctx.get(KIMINO_SERVICES.APPROVAL);
+    let detachApprovalPersistence = attachedApprovalSvc?.attachPersistence(approvalAdapter);
+
+    ctx.effect(() => {
+      return () => {
+        detachApprovalPersistence?.();
+        detachApprovalPersistence = undefined;
+        attachedApprovalSvc = undefined;
+      };
+    }, 'storage-local:approval-persistence');
+
+    ctx.inject([KIMINO_SERVICES.APPROVAL], (innerCtx) => {
+      const nextApprovalSvc = innerCtx.get(KIMINO_SERVICES.APPROVAL);
+      if (nextApprovalSvc && nextApprovalSvc !== attachedApprovalSvc && store.isOpen) {
+        detachApprovalPersistence?.();
+        attachedApprovalSvc = nextApprovalSvc;
+        detachApprovalPersistence = nextApprovalSvc.attachPersistence(approvalAdapter);
+      }
+      innerCtx.effect(() => {
+        return () => {
+          if (attachedApprovalSvc === nextApprovalSvc) {
+            detachApprovalPersistence?.();
+            detachApprovalPersistence = undefined;
+            attachedApprovalSvc = undefined;
+          }
+        };
+      }, 'storage-local:approval-persistence-inject');
+    });
 
     const knowledgeService = new LocalKnowledgeService({
       vaultDir: config.paths.vaultDir,

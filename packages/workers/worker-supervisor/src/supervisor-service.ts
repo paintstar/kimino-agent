@@ -34,7 +34,37 @@ export interface WorkerSupervisorOptions {
   projectsRegistryPath?: string;
   verifyTimeoutMs?: number;
   maxVerifySummaryChars?: number;
+  backgroundDrainTimeoutMs?: number;
   now?: () => Date;
+}
+
+export interface WorkerPlanDecisionInput {
+  taskId: string;
+  decision: 'approve' | 'revise' | 'cancel';
+  feedback?: string;
+  approvalToken?: string;
+}
+
+export interface WorkerSupervisorAsyncMethods {
+  delegateTaskAsync(request: WorkerDelegateRequest): Promise<WorkerTaskSnapshot>;
+  submitPlanDecisionAsync(input: WorkerPlanDecisionInput): Promise<WorkerTaskSnapshot>;
+  replyToWorkerAsync(payload: WorkerUserReplyPayload): Promise<WorkerTaskSnapshot>;
+  waitForBackgroundTasks(): Promise<void>;
+}
+
+export type AsyncCapableWorkerBridgeService = WorkerBridgeService &
+  WorkerSupervisorAsyncMethods;
+
+export function isAsyncCapableWorkerBridge(
+  service: WorkerBridgeService | undefined | null,
+): service is AsyncCapableWorkerBridgeService {
+  return (
+    Boolean(service) &&
+    typeof (service as Partial<WorkerSupervisorAsyncMethods>).delegateTaskAsync === 'function' &&
+    typeof (service as Partial<WorkerSupervisorAsyncMethods>).submitPlanDecisionAsync ===
+      'function' &&
+    typeof (service as Partial<WorkerSupervisorAsyncMethods>).replyToWorkerAsync === 'function'
+  );
 }
 
 interface TaskRuntimeContext {
@@ -50,7 +80,10 @@ function truncateText(text: string, maxLen = 240): string {
   return normalized.length <= maxLen ? normalized : `${normalized.slice(0, maxLen - 1)}…`;
 }
 
-export class WorkerSupervisorService extends Service implements WorkerBridgeService {
+export class WorkerSupervisorService
+  extends Service
+  implements WorkerBridgeService, WorkerSupervisorAsyncMethods
+{
   static inject = [KIMINO_SERVICES.APPROVAL] as const;
 
   readonly projectRegistry: ProjectRegistry;
@@ -59,10 +92,12 @@ export class WorkerSupervisorService extends Service implements WorkerBridgeServ
 
   private readonly config: KiminoConfig;
   private readonly nowFn: () => Date;
+  private readonly backgroundDrainTimeoutMs: number;
   private readonly drivers = new Map<WorkerDriverId, WorkerDriverContract>();
   private readonly runtimeMeta = new Map<string, TaskRuntimeContext>();
   private readonly eventListeners = new Set<(event: WorkerProgressEvent) => void>();
   private readonly activeTaskIds = new Set<string>();
+  private readonly inFlightBackgroundTasks = new Set<Promise<void>>();
   private readonly pendingLinkage = new Map<string, { token: string; cancelled: boolean }>();
   private readonly suppressAutoLinkageTokens = new Set<string>();
   private disposed = false;
@@ -75,6 +110,7 @@ export class WorkerSupervisorService extends Service implements WorkerBridgeServ
       ctx.get(KIMINO_SERVICES.CONFIG)?.get() ??
       loadKiminoConfig({ allowMissingConfigFile: true });
     this.nowFn = options.now ?? (() => new Date());
+    this.backgroundDrainTimeoutMs = options.backgroundDrainTimeoutMs ?? 5_000;
 
     this.projectRegistry = new ProjectRegistry({
       config: this.config,
@@ -126,6 +162,42 @@ export class WorkerSupervisorService extends Service implements WorkerBridgeServ
   }
 
   async delegateTask(request: WorkerDelegateRequest): Promise<WorkerTaskSnapshot> {
+    const { initialSnapshot, driver, shouldSkipPlanning, instruction } =
+      await this.prepareDelegatedTask(request);
+
+    if (shouldSkipPlanning) {
+      return await this.executeRunningTurn(initialSnapshot.id, driver, 'runExecute');
+    }
+
+    return await this.executePlanningTurn(initialSnapshot.id, driver, instruction);
+  }
+
+  async delegateTaskAsync(request: WorkerDelegateRequest): Promise<WorkerTaskSnapshot> {
+    const { initialSnapshot, driver, shouldSkipPlanning, instruction } =
+      await this.prepareDelegatedTask(request);
+
+    const immediateSnapshot = cloneJsonSerializable(
+      initialSnapshot,
+      'delegateTaskAsync.return',
+    );
+
+    this.scheduleBackgroundDriverTurn(initialSnapshot.id, async () => {
+      if (shouldSkipPlanning) {
+        await this.executeRunningTurn(initialSnapshot.id, driver, 'runExecute');
+      } else {
+        await this.executePlanningTurn(initialSnapshot.id, driver, instruction);
+      }
+    });
+
+    return immediateSnapshot;
+  }
+
+  private async prepareDelegatedTask(request: WorkerDelegateRequest): Promise<{
+    initialSnapshot: WorkerTaskSnapshot;
+    driver: WorkerDriverContract;
+    shouldSkipPlanning: boolean;
+    instruction: string;
+  }> {
     this.assertNotDisposed();
     const cleanReq = cloneJsonSerializable(request, 'delegateTask.request');
 
@@ -182,6 +254,17 @@ export class WorkerSupervisorService extends Service implements WorkerBridgeServ
       worktreePath = scratch.worktreePath;
     }
 
+    if (this.disposed) {
+      await this.sandboxManager
+        .discardSandbox({
+          baseRepoPath,
+          worktreePath,
+          worktreeBranch: branchName,
+        })
+        .catch(() => undefined);
+      this.assertNotDisposed();
+    }
+
     this.runtimeMeta.set(taskId, {
       requestedByChannel: cleanReq.requestedByChannel,
       requestedBySenderId: cleanReq.requestedBySenderId,
@@ -215,11 +298,12 @@ export class WorkerSupervisorService extends Service implements WorkerBridgeServ
     this.taskStore.save(initialSnapshot);
     this.emitStateChanged(taskId, driver.driverId, null, initialState);
 
-    if (shouldSkipPlanning) {
-      return await this.executeRunningTurn(taskId, driver, 'runExecute');
-    }
-
-    return await this.executePlanningTurn(taskId, driver, instruction);
+    return {
+      initialSnapshot,
+      driver,
+      shouldSkipPlanning,
+      instruction,
+    };
   }
 
   async getTask(taskId: string): Promise<WorkerTaskSnapshot | null> {
@@ -241,12 +325,73 @@ export class WorkerSupervisorService extends Service implements WorkerBridgeServ
     return cloneJsonSerializable(list, 'listTasks.return');
   }
 
-  async submitPlanDecision(input: {
-    taskId: string;
-    decision: 'approve' | 'revise' | 'cancel';
-    feedback?: string;
-    approvalToken?: string;
-  }): Promise<WorkerTaskSnapshot> {
+  async submitPlanDecision(input: WorkerPlanDecisionInput): Promise<WorkerTaskSnapshot> {
+    const prepared = await this.preparePlanDecision(input);
+    if (prepared.kind === 'completed') {
+      return prepared.snapshot;
+    }
+    if (prepared.kind === 'plan') {
+      return await this.executePlanningTurn(
+        prepared.snapshot.id,
+        prepared.driver,
+        prepared.instruction,
+      );
+    }
+    return await this.executeRunningTurn(
+      prepared.snapshot.id,
+      prepared.driver,
+      'runExecute',
+    );
+  }
+
+  async submitPlanDecisionAsync(input: WorkerPlanDecisionInput): Promise<WorkerTaskSnapshot> {
+    const prepared = await this.preparePlanDecision(input);
+    if (prepared.kind === 'completed') {
+      return prepared.snapshot;
+    }
+
+    const immediateSnapshot = cloneJsonSerializable(
+      prepared.snapshot,
+      'submitPlanDecisionAsync.return',
+    );
+
+    if (prepared.kind === 'plan') {
+      this.scheduleBackgroundDriverTurn(prepared.snapshot.id, async () => {
+        await this.executePlanningTurn(
+          prepared.snapshot.id,
+          prepared.driver,
+          prepared.instruction,
+        );
+      });
+      return immediateSnapshot;
+    }
+
+    this.scheduleBackgroundDriverTurn(prepared.snapshot.id, async () => {
+      await this.executeRunningTurn(
+        prepared.snapshot.id,
+        prepared.driver,
+        'runExecute',
+      );
+    });
+    return immediateSnapshot;
+  }
+
+  private async preparePlanDecision(
+    input: WorkerPlanDecisionInput,
+  ): Promise<
+    | { kind: 'completed'; snapshot: WorkerTaskSnapshot }
+    | {
+        kind: 'plan';
+        snapshot: WorkerTaskSnapshot;
+        driver: WorkerDriverContract;
+        instruction: string;
+      }
+    | {
+        kind: 'execute';
+        snapshot: WorkerTaskSnapshot;
+        driver: WorkerDriverContract;
+      }
+  > {
     this.assertNotDisposed();
     const cleanInput = cloneJsonSerializable(input, 'submitPlanDecision.input');
     this.cancelPendingLinkage(cleanInput.taskId);
@@ -258,6 +403,8 @@ export class WorkerSupervisorService extends Service implements WorkerBridgeServ
       );
     }
 
+    const driver =
+      cleanInput.decision === 'cancel' ? undefined : this.requireDriver(snap.driver);
     const meta = this.getRuntimeMeta(snap);
     const approval = this.getApprovalService();
 
@@ -292,8 +439,8 @@ export class WorkerSupervisorService extends Service implements WorkerBridgeServ
         this.resolveTicketSilently(approval, {
           token: ticket.token,
           selectedOptionKey: cleanInput.decision,
-          channel: meta.requestedByChannel ?? 'cli',
-          senderId: meta.requestedBySenderId ?? 'local',
+          channel: meta.requestedByChannel ?? ticket.boundChannel ?? 'cli',
+          senderId: meta.requestedBySenderId ?? ticket.boundSenderId ?? 'cli-local',
           note: cleanInput.feedback,
         });
       }
@@ -307,8 +454,8 @@ export class WorkerSupervisorService extends Service implements WorkerBridgeServ
         this.resolveTicketSilently(approval, {
           token: existingTicket.token,
           selectedOptionKey: cleanInput.decision,
-          channel: meta.requestedByChannel ?? 'cli',
-          senderId: meta.requestedBySenderId ?? 'local',
+          channel: meta.requestedByChannel ?? existingTicket.boundChannel ?? 'cli',
+          senderId: meta.requestedBySenderId ?? existingTicket.boundSenderId ?? 'cli-local',
           note: cleanInput.feedback,
         });
         if (cleanInput.decision === 'approve') {
@@ -324,10 +471,11 @@ export class WorkerSupervisorService extends Service implements WorkerBridgeServ
     }
 
     if (cleanInput.decision === 'cancel') {
-      return await this.discardWorktree(cleanInput.taskId);
+      return {
+        kind: 'completed',
+        snapshot: await this.discardWorktree(cleanInput.taskId),
+      };
     }
-
-    const driver = this.requireDriver(snap.driver);
 
     if (cleanInput.decision === 'revise') {
       const feedbackNote = cleanInput.feedback?.trim() || 'Please refine the implementation plan.';
@@ -339,24 +487,44 @@ export class WorkerSupervisorService extends Service implements WorkerBridgeServ
         pendingQuestion: null,
       });
       this.emitStateChanged(snap.id, snap.driver, 'awaiting_plan_approval', 'planning');
-      return await this.executePlanningTurn(updated.id, driver, revisedInstruction);
+      return {
+        kind: 'plan',
+        snapshot: updated,
+        driver: driver!,
+        instruction: revisedInstruction,
+      };
     }
 
     // decision === 'approve'
     const approvedInstruction = cleanInput.feedback?.trim()
       ? `${snap.instruction}\n\n[Approval Note]: ${cleanInput.feedback.trim()}`
       : snap.instruction;
-    this.updateTaskSnapshot(snap.id, {
+    const updated = this.updateTaskSnapshot(snap.id, {
       state: 'running',
       instruction: approvedInstruction,
       pendingApprovalToken: null,
       pendingQuestion: null,
     });
     this.emitStateChanged(snap.id, snap.driver, 'awaiting_plan_approval', 'running');
-    return await this.executeRunningTurn(snap.id, driver, 'runExecute');
+    return {
+      kind: 'execute',
+      snapshot: updated,
+      driver: driver!,
+    };
   }
 
   async replyToWorker(payload: WorkerUserReplyPayload): Promise<WorkerTaskSnapshot> {
+    return await this.handleReplyToWorker(payload, false);
+  }
+
+  async replyToWorkerAsync(payload: WorkerUserReplyPayload): Promise<WorkerTaskSnapshot> {
+    return await this.handleReplyToWorker(payload, true);
+  }
+
+  private async handleReplyToWorker(
+    payload: WorkerUserReplyPayload,
+    asyncMode: boolean,
+  ): Promise<WorkerTaskSnapshot> {
     this.assertNotDisposed();
     const cleanPayload = cloneJsonSerializable(payload, 'replyToWorker.payload');
     this.cancelPendingLinkage(cleanPayload.taskId);
@@ -370,12 +538,15 @@ export class WorkerSupervisorService extends Service implements WorkerBridgeServ
           : cleanPayload.decision === 'cancel'
             ? 'cancel'
             : 'approve';
-      return await this.submitPlanDecision({
+      const planInput: WorkerPlanDecisionInput = {
         taskId: snap.id,
         decision: planDecision,
         feedback: cleanPayload.message,
         approvalToken: cleanPayload.approvalToken,
-      });
+      };
+      return asyncMode
+        ? await this.submitPlanDecisionAsync(planInput)
+        : await this.submitPlanDecision(planInput);
     }
 
     if (snap.state === 'awaiting_merge') {
@@ -402,12 +573,19 @@ export class WorkerSupervisorService extends Service implements WorkerBridgeServ
       const driver = this.requireDriver(snap.driver);
       const revisionInput =
         cleanPayload.message?.trim() || 'Please revise the changes based on review feedback.';
-      this.updateTaskSnapshot(snap.id, {
+      const updated = this.updateTaskSnapshot(snap.id, {
         state: 'running',
         pendingApprovalToken: null,
         pendingQuestion: null,
       });
       this.emitStateChanged(snap.id, snap.driver, 'awaiting_merge', 'running');
+      if (asyncMode) {
+        const immediateSnapshot = cloneJsonSerializable(updated, 'replyToWorkerAsync.return');
+        this.scheduleBackgroundDriverTurn(snap.id, async () => {
+          await this.executeRunningTurn(snap.id, driver, 'resumeWithInput', revisionInput);
+        });
+        return immediateSnapshot;
+      }
       return await this.executeRunningTurn(snap.id, driver, 'resumeWithInput', revisionInput);
     }
 
@@ -417,53 +595,183 @@ export class WorkerSupervisorService extends Service implements WorkerBridgeServ
       );
     }
 
+    const meta = this.getRuntimeMeta(snap);
+    const approval = this.getApprovalService();
+    const taskTicket = snap.pendingApprovalToken
+      ? approval.getTicket(snap.pendingApprovalToken)
+      : undefined;
+    const suppliedTicket = cleanPayload.approvalToken
+      ? approval.getTicket(cleanPayload.approvalToken)
+      : undefined;
+
+    if (cleanPayload.approvalToken && !suppliedTicket) {
+      throw new ApprovalRequiredError(
+        'TICKET_NOT_FOUND',
+        `Approval ticket not found: ${cleanPayload.approvalToken}`,
+        { expectedAction: 'worker_high_risk', token: cleanPayload.approvalToken },
+      );
+    }
+
+    if (suppliedTicket) {
+      if (suppliedTicket.actionType !== 'worker_high_risk') {
+        throw new ApprovalRequiredError(
+          'ACTION_MISMATCH',
+          `Expected "worker_high_risk" ticket, got "${suppliedTicket.actionType}"`,
+          { expectedAction: 'worker_high_risk', token: suppliedTicket.token },
+        );
+      }
+      const boundTaskId =
+        typeof suppliedTicket.payload.taskId === 'string'
+          ? suppliedTicket.payload.taskId.trim()
+          : '';
+      if (!boundTaskId || boundTaskId !== snap.id) {
+        throw new ApprovalRequiredError(
+          'ACTION_MISMATCH',
+          `Ticket "${suppliedTicket.token}" belongs to task "${boundTaskId || 'unbound'}", not "${snap.id}"`,
+          { expectedAction: 'worker_high_risk', token: suppliedTicket.token },
+        );
+      }
+      if (
+        taskTicket?.actionType === 'worker_high_risk' &&
+        suppliedTicket.token !== taskTicket.token
+      ) {
+        throw new ApprovalRequiredError(
+          'ACTION_MISMATCH',
+          `Ticket "${suppliedTicket.token}" does not match active high-risk ticket "${taskTicket.token}" for task "${snap.id}"`,
+          { expectedAction: 'worker_high_risk', token: suppliedTicket.token },
+        );
+      }
+    }
+
+    const highRiskTicket =
+      taskTicket?.actionType === 'worker_high_risk' ? taskTicket : suppliedTicket;
+    const isHighRiskGate =
+      Boolean(highRiskTicket) || Boolean(snap.pendingApprovalToken && !taskTicket);
+
     if (cleanPayload.decision === 'cancel') {
+      if (highRiskTicket && highRiskTicket.status === 'pending') {
+        this.resolveTicketSilently(approval, {
+          token: highRiskTicket.token,
+          decision: 'reject',
+          selectedOptionKey: 'cancel',
+          channel: meta.requestedByChannel ?? highRiskTicket.boundChannel ?? 'cli',
+          senderId: meta.requestedBySenderId ?? highRiskTicket.boundSenderId ?? 'cli-local',
+          note: cleanPayload.message,
+        });
+      }
       return await this.discardWorktree(snap.id);
     }
 
-    const meta = this.getRuntimeMeta(snap);
-    const approval = this.getApprovalService();
-    const tokenToCheck = cleanPayload.approvalToken ?? snap.pendingApprovalToken;
+    const driver = this.requireDriver(snap.driver);
+    let userInput: string;
 
-    if (tokenToCheck) {
-      const ticket = approval.getTicket(tokenToCheck);
-      if (cleanPayload.approvalToken && !ticket) {
-        throw new ApprovalRequiredError(
-          'TICKET_NOT_FOUND',
-          `Approval ticket not found: ${cleanPayload.approvalToken}`,
-          { expectedAction: 'worker_high_risk', token: cleanPayload.approvalToken },
-        );
-      }
-      if (ticket && ticket.actionType === 'worker_high_risk') {
-        const wantsApprove = cleanPayload.decision !== 'revise';
-        if (ticket.status === 'pending') {
+    if (isHighRiskGate) {
+      // PHYSICAL SAFETY GATE (P0-5 Fail-Closed):
+      // NEVER silently approve a pending high-risk ticket when `decision` is `undefined` or `'revise'`.
+      // High-risk consumption is permitted ONLY when `decision === 'approve'`, OR when the caller
+      // explicitly passed an `approvalToken` already pre-approved in IM/WebUI (`status === 'approved'`)
+      // without passing `decision: 'revise' | 'cancel'`.
+      const explicitlyPreApprovedViaSuppliedToken =
+        cleanPayload.decision === undefined &&
+        Boolean(cleanPayload.approvalToken) &&
+        suppliedTicket?.status === 'approved' &&
+        (suppliedTicket.selectedOptionKey === undefined ||
+          suppliedTicket.selectedOptionKey === 'approve');
+
+      const shouldApproveHighRisk =
+        cleanPayload.decision === 'approve' || explicitlyPreApprovedViaSuppliedToken;
+
+      if (shouldApproveHighRisk) {
+        if (!highRiskTicket) {
+          const missingToken = cleanPayload.approvalToken ?? snap.pendingApprovalToken ?? '';
+          approval.consumeApprovedTicket(missingToken, 'worker_high_risk');
+          throw new ApprovalRequiredError(
+            'TICKET_NOT_FOUND',
+            `High-risk approval ticket not found for task "${snap.id}"`,
+            { expectedAction: 'worker_high_risk', token: missingToken },
+          );
+        }
+
+        const boundTaskId =
+          typeof highRiskTicket.payload.taskId === 'string'
+            ? highRiskTicket.payload.taskId.trim()
+            : '';
+        if (!boundTaskId || boundTaskId !== snap.id) {
+          throw new ApprovalRequiredError(
+            'ACTION_MISMATCH',
+            `Approval ticket "${highRiskTicket.token}" is bound to task "${boundTaskId || 'unbound'}", not "${snap.id}"`,
+            { expectedAction: 'worker_high_risk', token: highRiskTicket.token },
+          );
+        }
+
+        if (highRiskTicket.status === 'pending') {
           this.resolveTicketSilently(approval, {
-            token: ticket.token,
-            selectedOptionKey: wantsApprove ? 'approve' : 'revise',
-            channel: meta.requestedByChannel ?? 'cli',
-            senderId: meta.requestedBySenderId ?? 'local',
+            token: highRiskTicket.token,
+            decision: 'approve',
+            selectedOptionKey: 'approve',
+            channel: meta.requestedByChannel ?? highRiskTicket.boundChannel ?? 'cli',
+            senderId: meta.requestedBySenderId ?? highRiskTicket.boundSenderId ?? 'cli-local',
             note: cleanPayload.message,
           });
         }
-        if (wantsApprove) {
-          approval.consumeApprovedTicket(ticket.token, 'worker_high_risk');
+
+        const consumedTicket = approval.consumeApprovedTicket(
+          highRiskTicket.token,
+          'worker_high_risk',
+        );
+        if (
+          consumedTicket.selectedOptionKey !== undefined &&
+          consumedTicket.selectedOptionKey !== 'approve'
+        ) {
+          throw new ApprovalRequiredError(
+            'ACTION_MISMATCH',
+            `Approval ticket "${highRiskTicket.token}" was resolved with option "${consumedTicket.selectedOptionKey}", which does not authorize high-risk execution`,
+            { expectedAction: 'worker_high_risk', token: highRiskTicket.token },
+          );
         }
+
+        userInput = cleanPayload.message?.trim() || 'Approved: proceed with the operation.';
+      } else {
+        if (highRiskTicket && highRiskTicket.status === 'pending') {
+          this.resolveTicketSilently(approval, {
+            token: highRiskTicket.token,
+            decision: 'reject',
+            selectedOptionKey: 'revise',
+            channel: meta.requestedByChannel ?? highRiskTicket.boundChannel ?? 'cli',
+            senderId: meta.requestedBySenderId ?? highRiskTicket.boundSenderId ?? 'cli-local',
+            note: cleanPayload.message,
+          });
+        }
+
+        const userMsg = cleanPayload.message?.trim();
+        userInput = `User DENIED high-risk operation (decision: reject / deny).${
+          userMsg
+            ? ` Feedback: ${userMsg}`
+            : ' Choose a safe alternative without destructive/out-of-sandbox actions.'
+        }`;
       }
+    } else {
+      userInput =
+        cleanPayload.message?.trim() ||
+        (cleanPayload.decision === 'revise'
+          ? 'Denied: do not execute that operation; take a safer alternative.'
+          : 'Approved: proceed with the operation.');
     }
 
-    const driver = this.requireDriver(snap.driver);
-    const userInput =
-      cleanPayload.message?.trim() ||
-      (cleanPayload.decision === 'revise'
-        ? 'Denied: do not execute that operation; take a safer alternative.'
-        : 'Approved: proceed with the operation.');
-
-    this.updateTaskSnapshot(snap.id, {
+    const updated = this.updateTaskSnapshot(snap.id, {
       state: 'running',
       pendingApprovalToken: null,
       pendingQuestion: null,
     });
     this.emitStateChanged(snap.id, snap.driver, 'awaiting_user_input', 'running');
+
+    if (asyncMode) {
+      const immediateSnapshot = cloneJsonSerializable(updated, 'replyToWorkerAsync.return');
+      this.scheduleBackgroundDriverTurn(snap.id, async () => {
+        await this.executeRunningTurn(snap.id, driver, 'resumeWithInput', userInput);
+      });
+      return immediateSnapshot;
+    }
 
     return await this.executeRunningTurn(snap.id, driver, 'resumeWithInput', userInput);
   }
@@ -590,7 +898,22 @@ export class WorkerSupervisorService extends Service implements WorkerBridgeServ
     const snap = this.requireTask(taskId);
     const previousState = snap.state;
 
-    if (this.activeTaskIds.has(snap.id)) {
+    if (snap.pendingApprovalToken) {
+      const approval = this.ctx.get(KIMINO_SERVICES.APPROVAL);
+      const pendingTicket = approval?.getTicket(snap.pendingApprovalToken);
+      if (approval && pendingTicket && pendingTicket.status === 'pending') {
+        const meta = this.getRuntimeMeta(snap);
+        this.resolveTicketSilently(approval, {
+          token: pendingTicket.token,
+          decision: 'reject',
+          selectedOptionKey: 'cancel',
+          channel: meta.requestedByChannel ?? pendingTicket.boundChannel ?? 'cli',
+          senderId: meta.requestedBySenderId ?? pendingTicket.boundSenderId ?? 'cli-local',
+        });
+      }
+    }
+
+    if (this.activeTaskIds.has(snap.id) || previousState === 'awaiting_user_input') {
       const driver = this.drivers.get(snap.driver);
       if (driver) {
         await driver.abort(snap.id, snap.remoteSessionId ?? undefined).catch(() => undefined);
@@ -623,6 +946,10 @@ export class WorkerSupervisorService extends Service implements WorkerBridgeServ
     return () => {
       this.eventListeners.delete(listener);
     };
+  }
+
+  async waitForBackgroundTasks(): Promise<void> {
+    await this.drainBackgroundTasks(this.backgroundDrainTimeoutMs);
   }
 
   private async executePlanningTurn(
@@ -704,8 +1031,8 @@ export class WorkerSupervisorService extends Service implements WorkerBridgeServ
       return cloneJsonSerializable(updated, 'executePlanningTurn.return');
     } catch (error) {
       const latest = this.taskStore.get(taskId);
-      if (latest && latest.state === 'cancelled') {
-        return cloneJsonSerializable(latest, 'executePlanningTurn.cancelledCatch');
+      if (this.disposed || !latest || latest.state === 'cancelled') {
+        return cloneJsonSerializable(latest ?? snap, 'executePlanningTurn.cancelledCatch');
       }
       const errorMessage = error instanceof Error ? error.message : String(error);
       const failed = this.updateTaskSnapshot(taskId, {
@@ -881,8 +1208,8 @@ export class WorkerSupervisorService extends Service implements WorkerBridgeServ
       return cloneJsonSerializable(completed, 'executeRunningTurn.completed');
     } catch (error) {
       const latest = this.taskStore.get(taskId);
-      if (latest && latest.state === 'cancelled') {
-        return cloneJsonSerializable(latest, 'executeRunningTurn.cancelledCatch');
+      if (this.disposed || !latest || latest.state === 'cancelled') {
+        return cloneJsonSerializable(latest ?? snap, 'executeRunningTurn.cancelledCatch');
       }
       const errorMessage = error instanceof Error ? error.message : String(error);
       const failed = this.updateTaskSnapshot(taskId, {
@@ -1036,11 +1363,9 @@ export class WorkerSupervisorService extends Service implements WorkerBridgeServ
       if (this.pendingLinkage.get(payloadTaskId) === entry) {
         this.pendingLinkage.delete(payloadTaskId);
       }
-      void this.runResolvedApprovalLinkage(payloadTaskId, ticket).catch((err) => {
-        this.ctx
-          .get(KIMINO_SERVICES.HEALTH)
-          ?.reportDegraded('worker-supervisor:approval-linkage', err);
-      });
+      this.enqueueBackgroundExecution('approval-linkage', () =>
+        this.runResolvedApprovalLinkage(payloadTaskId, ticket),
+      );
     });
   }
 
@@ -1116,6 +1441,7 @@ export class WorkerSupervisorService extends Service implements WorkerBridgeServ
     approval: ApprovalServiceContract,
     input: {
       token: string;
+      decision?: 'approve' | 'reject';
       selectedOptionKey: string;
       channel: ChannelId;
       senderId: string;
@@ -1127,6 +1453,72 @@ export class WorkerSupervisorService extends Service implements WorkerBridgeServ
       approval.resolveByCallback(input);
     } finally {
       this.suppressAutoLinkageTokens.delete(input.token);
+    }
+  }
+
+  private scheduleBackgroundDriverTurn(
+    taskId: string,
+    turnRunner: () => Promise<unknown>,
+  ): void {
+    this.activeTaskIds.add(taskId);
+    this.enqueueBackgroundExecution(`task:${taskId}`, async () => {
+      await Promise.resolve();
+      const latest = this.taskStore.get(taskId);
+      if (this.disposed || !latest || latest.state === 'cancelled') {
+        this.activeTaskIds.delete(taskId);
+        return;
+      }
+      await turnRunner();
+    });
+  }
+
+  private enqueueBackgroundExecution(
+    label: string,
+    runner: () => Promise<unknown>,
+  ): void {
+    let trackedPromise!: Promise<void>;
+    trackedPromise = (async () => {
+      try {
+        await runner();
+      } catch (err) {
+        if (!this.disposed) {
+          this.ctx
+            .get(KIMINO_SERVICES.HEALTH)
+            ?.reportDegraded(`worker-supervisor:${label}`, err);
+        }
+      }
+    })().finally(() => {
+      this.inFlightBackgroundTasks.delete(trackedPromise);
+    });
+    this.inFlightBackgroundTasks.add(trackedPromise);
+  }
+
+  private async drainBackgroundTasks(timeoutMs: number): Promise<void> {
+    if (this.inFlightBackgroundTasks.size === 0) {
+      return;
+    }
+
+    const deadline = Date.now() + Math.max(0, timeoutMs);
+    while (this.inFlightBackgroundTasks.size > 0) {
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) {
+        break;
+      }
+      const snapshot = Array.from(this.inFlightBackgroundTasks);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          Promise.allSettled(snapshot),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, remainingMs);
+            timer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (timer !== undefined) {
+          clearTimeout(timer);
+        }
+      }
     }
   }
 
@@ -1277,6 +1669,8 @@ export class WorkerSupervisorService extends Service implements WorkerBridgeServ
         }
       }),
     );
+
+    await this.drainBackgroundTasks(this.backgroundDrainTimeoutMs);
 
     this.drivers.clear();
     this.runtimeMeta.clear();

@@ -45,56 +45,128 @@ import {
 
 export type LLMSlotConfig = KiminoConfig['llm']['slots'][LLMSlot];
 
-const PROVIDER_FALLBACK_ENDPOINTS: Record<
-  string,
-  { api: Api; baseUrl: string; defaultEnvKeys: readonly string[] }
-> = {
+interface ProviderEndpointSpec {
+  api: Api;
+  baseUrl: string;
+  contextWindow: number;
+  maxTokens: number;
+  defaultEnvKeys: readonly string[];
+  baseUrlEnvKeys: readonly string[];
+}
+
+const PROVIDER_FALLBACK_ENDPOINTS: Record<string, ProviderEndpointSpec> = {
   anthropic: {
     api: 'anthropic-messages',
     baseUrl: 'https://api.anthropic.com',
+    contextWindow: 200_000,
+    maxTokens: 16_384,
     defaultEnvKeys: ['ANTHROPIC_API_KEY'],
+    baseUrlEnvKeys: ['ANTHROPIC_BASE_URL'],
   },
   google: {
     api: 'google-generative-ai',
     baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+    contextWindow: 1_048_576,
+    maxTokens: 65_536,
     defaultEnvKeys: ['GEMINI_API_KEY', 'GOOGLE_API_KEY'],
+    baseUrlEnvKeys: ['GEMINI_BASE_URL', 'GOOGLE_GEMINI_BASE_URL'],
+  },
+  gemini: {
+    api: 'google-generative-ai',
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+    contextWindow: 1_048_576,
+    maxTokens: 65_536,
+    defaultEnvKeys: ['GEMINI_API_KEY', 'GOOGLE_API_KEY'],
+    baseUrlEnvKeys: ['GEMINI_BASE_URL', 'GOOGLE_GEMINI_BASE_URL'],
   },
   'google-vertex': {
     api: 'google-vertex',
     baseUrl: '',
+    contextWindow: 1_048_576,
+    maxTokens: 65_536,
     defaultEnvKeys: ['GOOGLE_CLOUD_API_KEY'],
+    baseUrlEnvKeys: [],
   },
   openai: {
     api: 'openai-completions',
     baseUrl: 'https://api.openai.com/v1',
+    contextWindow: 128_000,
+    maxTokens: 16_384,
     defaultEnvKeys: ['OPENAI_API_KEY'],
+    baseUrlEnvKeys: ['OPENAI_BASE_URL'],
+  },
+  'openai-responses': {
+    api: 'openai-responses',
+    baseUrl: 'https://api.openai.com/v1',
+    contextWindow: 128_000,
+    maxTokens: 16_384,
+    defaultEnvKeys: ['OPENAI_API_KEY'],
+    baseUrlEnvKeys: ['OPENAI_BASE_URL'],
   },
   deepseek: {
     api: 'openai-completions',
     baseUrl: 'https://api.deepseek.com',
+    contextWindow: 128_000,
+    maxTokens: 16_384,
     defaultEnvKeys: ['DEEPSEEK_API_KEY'],
+    baseUrlEnvKeys: ['DEEPSEEK_BASE_URL'],
   },
   openrouter: {
     api: 'openai-completions',
     baseUrl: 'https://openrouter.ai/api/v1',
+    contextWindow: 128_000,
+    maxTokens: 16_384,
     defaultEnvKeys: ['OPENROUTER_API_KEY'],
+    baseUrlEnvKeys: ['OPENROUTER_BASE_URL'],
   },
   siliconflow: {
     api: 'openai-completions',
     baseUrl: 'https://api.siliconflow.cn/v1',
+    contextWindow: 128_000,
+    maxTokens: 16_384,
     defaultEnvKeys: ['SILICONFLOW_API_KEY'],
+    baseUrlEnvKeys: ['SILICONFLOW_BASE_URL'],
   },
   mistral: {
     api: 'mistral-conversations',
     baseUrl: 'https://api.mistral.ai',
+    contextWindow: 128_000,
+    maxTokens: 16_384,
     defaultEnvKeys: ['MISTRAL_API_KEY'],
+    baseUrlEnvKeys: ['MISTRAL_BASE_URL'],
+  },
+  groq: {
+    api: 'openai-completions',
+    baseUrl: 'https://api.groq.com/openai/v1',
+    contextWindow: 128_000,
+    maxTokens: 16_384,
+    defaultEnvKeys: ['GROQ_API_KEY'],
+    baseUrlEnvKeys: ['GROQ_BASE_URL'],
+  },
+  xai: {
+    api: 'openai-completions',
+    baseUrl: 'https://api.x.ai/v1',
+    contextWindow: 128_000,
+    maxTokens: 16_384,
+    defaultEnvKeys: ['XAI_API_KEY'],
+    baseUrlEnvKeys: ['XAI_BASE_URL'],
   },
   'amazon-bedrock': {
     api: 'bedrock-converse-stream',
     baseUrl: '',
+    contextWindow: 200_000,
+    maxTokens: 16_384,
     defaultEnvKeys: [],
+    baseUrlEnvKeys: [],
   },
 };
+
+const OPENAI_REASONING_MODEL_ID_REGEX = /(?:^|\/)o(?:1|3|4)(?:$|[-_])/i;
+
+const RESPONSES_ONLY_OPENAI_MODEL_REGEX =
+  /(?:^|\/)(?:o1-pro|o3-pro|o3-deep-research|o4-mini-deep-research|gpt-5(?:\.\d+)?-pro|gpt-5(?:\.\d+)?-codex(?:-[a-z0-9]+)*)(?:$|[-_])/i;
+
+const HISTORY_UNSIGNED_MARKER = 'history-unsigned';
 
 const ZERO_PI_USAGE: PiUsage = {
   input: 0,
@@ -237,7 +309,222 @@ function toLLMToolCall(tc: PiToolCall): LLMToolCall {
     id: tc.id,
     name: tc.name,
     arguments: normalizeToolArguments(tc.arguments),
+    ...(typeof tc.thoughtSignature === 'string' && tc.thoughtSignature.length > 0
+      ? { thoughtSignature: tc.thoughtSignature }
+      : {}),
   };
+}
+
+function stripResponsesToolCallItemId(id: string): string {
+  const pipeIndex = id.indexOf('|');
+  if (pipeIndex <= 0) {
+    return id;
+  }
+  return id.slice(0, pipeIndex);
+}
+
+interface ParsedProviderMessageMeta {
+  provider: string;
+  model: string;
+  api: Api;
+  responseId?: string;
+  content: AssistantMessage['content'];
+}
+
+export function buildProviderMessageMeta(
+  message: AssistantMessage,
+  piModel: PiModel<Api>,
+): JsonObject {
+  const sanitizedContent: JsonValue[] = [];
+
+  for (const block of message.content) {
+    if (block.type === 'thinking') {
+      const thinking = typeof block.thinking === 'string' ? block.thinking : '';
+      const thinkingSignature =
+        typeof block.thinkingSignature === 'string' && block.thinkingSignature.length > 0
+          ? block.thinkingSignature
+          : undefined;
+      const redacted = block.redacted === true ? true : undefined;
+
+      if (thinking.length === 0 && thinkingSignature === undefined && redacted === undefined) {
+        continue;
+      }
+
+      const item: JsonObject = {
+        type: 'thinking',
+        thinking,
+        ...(thinkingSignature !== undefined ? { thinkingSignature } : {}),
+        ...(redacted !== undefined ? { redacted } : {}),
+      };
+      sanitizedContent.push(item);
+      continue;
+    }
+
+    if (block.type === 'text') {
+      const text = typeof block.text === 'string' ? block.text : '';
+      const textSignature =
+        typeof block.textSignature === 'string' && block.textSignature.length > 0
+          ? block.textSignature
+          : undefined;
+
+      if (text.length === 0 && textSignature === undefined) {
+        continue;
+      }
+
+      const item: JsonObject = {
+        type: 'text',
+        text,
+        ...(textSignature !== undefined ? { textSignature } : {}),
+      };
+      sanitizedContent.push(item);
+      continue;
+    }
+
+    if (block.type === 'toolCall') {
+      const thoughtSignature =
+        typeof block.thoughtSignature === 'string' && block.thoughtSignature.length > 0
+          ? block.thoughtSignature
+          : undefined;
+
+      const item: JsonObject = {
+        type: 'toolCall',
+        id: block.id,
+        name: block.name,
+        arguments: normalizeToolArguments(block.arguments),
+        ...(thoughtSignature !== undefined ? { thoughtSignature } : {}),
+      };
+      sanitizedContent.push(item);
+    }
+  }
+
+  return {
+    provider: piModel.provider,
+    model: piModel.id,
+    api: piModel.api,
+    ...(typeof message.responseId === 'string' && message.responseId.length > 0
+      ? { responseId: message.responseId }
+      : {}),
+    content: sanitizedContent,
+  };
+}
+
+function parseProviderMessageMeta(
+  rawMeta: JsonObject | undefined,
+): ParsedProviderMessageMeta | undefined {
+  if (!rawMeta || typeof rawMeta !== 'object' || Array.isArray(rawMeta)) {
+    return undefined;
+  }
+  const provider = rawMeta['provider'];
+  const model = rawMeta['model'];
+  const api = rawMeta['api'];
+  const rawContent = rawMeta['content'];
+  const responseId = rawMeta['responseId'];
+
+  if (
+    typeof provider !== 'string' ||
+    provider.length === 0 ||
+    typeof model !== 'string' ||
+    model.length === 0 ||
+    typeof api !== 'string' ||
+    api.length === 0 ||
+    !Array.isArray(rawContent)
+  ) {
+    return undefined;
+  }
+
+  const content: AssistantMessage['content'] = [];
+  for (const rawBlock of rawContent) {
+    if (!rawBlock || typeof rawBlock !== 'object' || Array.isArray(rawBlock)) {
+      continue;
+    }
+    const blockObj = rawBlock as Record<string, unknown>;
+    const blockType = blockObj['type'];
+
+    if (blockType === 'thinking') {
+      const thinking = typeof blockObj['thinking'] === 'string' ? blockObj['thinking'] : '';
+      const thinkingSignature =
+        typeof blockObj['thinkingSignature'] === 'string' &&
+        blockObj['thinkingSignature'].length > 0
+          ? blockObj['thinkingSignature']
+          : undefined;
+      const redacted = typeof blockObj['redacted'] === 'boolean' ? blockObj['redacted'] : undefined;
+      content.push({
+        type: 'thinking',
+        thinking,
+        ...(thinkingSignature !== undefined ? { thinkingSignature } : {}),
+        ...(redacted !== undefined ? { redacted } : {}),
+      });
+      continue;
+    }
+
+    if (blockType === 'text') {
+      const text = typeof blockObj['text'] === 'string' ? blockObj['text'] : '';
+      const textSignature =
+        typeof blockObj['textSignature'] === 'string' && blockObj['textSignature'].length > 0
+          ? blockObj['textSignature']
+          : undefined;
+      content.push({
+        type: 'text',
+        text,
+        ...(textSignature !== undefined ? { textSignature } : {}),
+      });
+      continue;
+    }
+
+    if (blockType === 'toolCall') {
+      const id = blockObj['id'];
+      const name = blockObj['name'];
+      if (typeof id !== 'string' || typeof name !== 'string') {
+        continue;
+      }
+      const thoughtSignature =
+        typeof blockObj['thoughtSignature'] === 'string' &&
+        blockObj['thoughtSignature'].length > 0
+          ? blockObj['thoughtSignature']
+          : undefined;
+      content.push({
+        type: 'toolCall',
+        id,
+        name,
+        arguments: normalizeToolArguments(blockObj['arguments']),
+        ...(thoughtSignature !== undefined ? { thoughtSignature } : {}),
+      });
+    }
+  }
+
+  return {
+    provider,
+    model,
+    api: api as Api,
+    ...(typeof responseId === 'string' && responseId.length > 0 ? { responseId } : {}),
+    content,
+  };
+}
+
+function buildFallbackAssistantBlocks(
+  msg: LLMMessage,
+  options: { preserveToolThoughtSignature: boolean },
+): AssistantMessage['content'] {
+  const blocks: AssistantMessage['content'] = [];
+  if (msg.content.length > 0) {
+    blocks.push({ type: 'text', text: msg.content });
+  }
+  if (msg.toolCalls && msg.toolCalls.length > 0) {
+    for (const tc of msg.toolCalls) {
+      blocks.push({
+        type: 'toolCall',
+        id: stripResponsesToolCallItemId(tc.id),
+        name: tc.name,
+        arguments: tc.arguments,
+        ...(options.preserveToolThoughtSignature &&
+        typeof tc.thoughtSignature === 'string' &&
+        tc.thoughtSignature.length > 0
+          ? { thoughtSignature: tc.thoughtSignature }
+          : {}),
+      });
+    }
+  }
+  return blocks;
 }
 
 function toPiTools(tools: readonly LLMToolDefinition[] | undefined): PiTool[] | undefined {
@@ -290,6 +577,7 @@ export function convertRequestToPiContext(
 
   const piMessages: PiMessage[] = [];
   const toolNameByCallId = new Map<string, string>();
+  const callIdRewriteMap = new Map<string, string>();
 
   for (let i = cursor; i < messages.length; i++) {
     const msg = messages[i];
@@ -318,29 +606,138 @@ export function convertRequestToPiContext(
     }
 
     if (msg.role === 'assistant') {
-      const contentBlocks: AssistantMessage['content'] = [];
-      if (msg.content.length > 0 || !msg.toolCalls || msg.toolCalls.length === 0) {
-        if (msg.content.length > 0) {
-          contentBlocks.push({ type: 'text', text: msg.content });
-        }
+      const parsedMeta = parseProviderMessageMeta(msg.providerMessageMeta);
+      const isSameProviderAndApi =
+        parsedMeta !== undefined &&
+        parsedMeta.provider === model.provider &&
+        parsedMeta.api === model.api;
+      const isExactSameModel = isSameProviderAndApi && parsedMeta.model === model.id;
+
+      if (parsedMeta && isSameProviderAndApi) {
+        const sourceBlocks =
+          parsedMeta.content.length > 0
+            ? parsedMeta.content
+            : buildFallbackAssistantBlocks(msg, {
+                preserveToolThoughtSignature: isExactSameModel,
+              });
+
+        const restoredBlocks: AssistantMessage['content'] = sourceBlocks.map((block) => {
+          if (block.type !== 'toolCall') {
+            return block;
+          }
+          if (isExactSameModel) {
+            toolNameByCallId.set(block.id, block.name);
+            callIdRewriteMap.set(block.id, block.id);
+            const stripped = stripResponsesToolCallItemId(block.id);
+            if (stripped !== block.id) {
+              toolNameByCallId.set(stripped, block.name);
+              callIdRewriteMap.set(stripped, block.id);
+            }
+            return block;
+          }
+
+          const strippedId = stripResponsesToolCallItemId(block.id);
+          toolNameByCallId.set(block.id, block.name);
+          toolNameByCallId.set(strippedId, block.name);
+          callIdRewriteMap.set(block.id, strippedId);
+          callIdRewriteMap.set(strippedId, strippedId);
+          return {
+            ...block,
+            id: strippedId,
+          };
+        });
+
+        const hasToolCalls = restoredBlocks.some((b) => b.type === 'toolCall');
+        piMessages.push({
+          role: 'assistant',
+          content: restoredBlocks,
+          api: parsedMeta.api,
+          provider: parsedMeta.provider,
+          model: parsedMeta.model,
+          ...(parsedMeta.responseId !== undefined ? { responseId: parsedMeta.responseId } : {}),
+          usage: ZERO_PI_USAGE,
+          stopReason: hasToolCalls ? 'toolUse' : 'stop',
+          timestamp: 0,
+        });
+        continue;
       }
+
+      if (parsedMeta) {
+        // Cross-provider or cross-API history: preserve origin metadata so `pi-ai` treats
+        // the turn as foreign, and strip OpenAI Responses `|fc_...` item suffixes.
+        const sourceBlocks =
+          parsedMeta.content.length > 0
+            ? parsedMeta.content
+            : buildFallbackAssistantBlocks(msg, { preserveToolThoughtSignature: false });
+
+        const foreignBlocks: AssistantMessage['content'] = sourceBlocks.map((block) => {
+          if (block.type !== 'toolCall') {
+            return block;
+          }
+          const strippedId = stripResponsesToolCallItemId(block.id);
+          toolNameByCallId.set(block.id, block.name);
+          toolNameByCallId.set(strippedId, block.name);
+          callIdRewriteMap.set(block.id, strippedId);
+          callIdRewriteMap.set(strippedId, strippedId);
+          return {
+            ...block,
+            id: strippedId,
+          };
+        });
+
+        const hasToolCalls = foreignBlocks.some((b) => b.type === 'toolCall');
+        const foreignModelTag =
+          parsedMeta.provider === model.provider && parsedMeta.model === model.id
+            ? `${parsedMeta.model}@${parsedMeta.api}`
+            : parsedMeta.model;
+
+        piMessages.push({
+          role: 'assistant',
+          content: foreignBlocks,
+          api: parsedMeta.api,
+          provider: parsedMeta.provider,
+          model: foreignModelTag,
+          usage: ZERO_PI_USAGE,
+          stopReason: hasToolCalls ? 'toolUse' : 'stop',
+          timestamp: 0,
+        });
+        continue;
+      }
+
+      // No `providerMessageMeta` attached: check whether caller explicitly supplied tool-level
+      // `thoughtSignature` for a `thoughtSignature`-compatible API; otherwise mark unsigned/foreign
+      // and strip Responses API `|fc_...` suffixes so `pi-ai` applies safe cross-model fallback.
+      const supportsDirectToolThoughtSignature =
+        model.api === 'google-generative-ai' ||
+        model.api === 'google-vertex' ||
+        model.api === 'openai-completions';
+      const hasExplicitToolThoughtSignature =
+        supportsDirectToolThoughtSignature &&
+        Boolean(
+          msg.toolCalls?.some(
+            (tc) => typeof tc.thoughtSignature === 'string' && tc.thoughtSignature.length > 0,
+          ),
+        );
+
+      const contentBlocks = buildFallbackAssistantBlocks(msg, {
+        preserveToolThoughtSignature: hasExplicitToolThoughtSignature,
+      });
       if (msg.toolCalls && msg.toolCalls.length > 0) {
         for (const tc of msg.toolCalls) {
+          const strippedId = stripResponsesToolCallItemId(tc.id);
           toolNameByCallId.set(tc.id, tc.name);
-          contentBlocks.push({
-            type: 'toolCall',
-            id: tc.id,
-            name: tc.name,
-            arguments: tc.arguments,
-          });
+          toolNameByCallId.set(strippedId, tc.name);
+          callIdRewriteMap.set(tc.id, strippedId);
+          callIdRewriteMap.set(strippedId, strippedId);
         }
       }
+
       piMessages.push({
         role: 'assistant',
         content: contentBlocks,
-        api: model.api,
-        provider: model.provider,
-        model: model.id,
+        api: hasExplicitToolThoughtSignature ? model.api : (HISTORY_UNSIGNED_MARKER as Api),
+        provider: hasExplicitToolThoughtSignature ? model.provider : HISTORY_UNSIGNED_MARKER,
+        model: hasExplicitToolThoughtSignature ? model.id : HISTORY_UNSIGNED_MARKER,
         usage: ZERO_PI_USAGE,
         stopReason: msg.toolCalls && msg.toolCalls.length > 0 ? 'toolUse' : 'stop',
         timestamp: 0,
@@ -349,8 +746,10 @@ export function convertRequestToPiContext(
     }
 
     if (msg.role === 'tool') {
-      const callId = msg.toolCallId ?? `tool_call_${i}`;
-      const resolvedToolName = msg.name ?? toolNameByCallId.get(callId) ?? 'tool';
+      const rawCallId = msg.toolCallId ?? `tool_call_${i}`;
+      const callId = callIdRewriteMap.get(rawCallId) ?? stripResponsesToolCallItemId(rawCallId);
+      const resolvedToolName =
+        msg.name ?? toolNameByCallId.get(rawCallId) ?? toolNameByCallId.get(callId) ?? 'tool';
       piMessages.push({
         role: 'toolResult',
         toolCallId: callId,
@@ -373,6 +772,57 @@ export function convertRequestToPiContext(
   };
 }
 
+function normalizeBaseUrl(raw: string | undefined): string | undefined {
+  if (typeof raw !== 'string') {
+    return undefined;
+  }
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+export function resolveSlotCustomBaseUrl(
+  provider: string,
+  configuredBaseUrl: string,
+  env?: Record<string, string | undefined>,
+): string | undefined {
+  const direct = normalizeBaseUrl(configuredBaseUrl);
+  if (direct !== undefined) {
+    return direct;
+  }
+  if (!env) {
+    return undefined;
+  }
+  const envKeys = PROVIDER_FALLBACK_ENDPOINTS[provider]?.baseUrlEnvKeys ?? [];
+  for (const key of envKeys) {
+    const candidate = normalizeBaseUrl(env[key]);
+    if (candidate !== undefined) {
+      return candidate;
+    }
+  }
+  return undefined;
+}
+
+export function isOfficialOpenAiBaseUrl(baseUrl: string): boolean {
+  const trimmed = baseUrl.trim();
+  if (trimmed.length === 0) {
+    return true;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.hostname.toLowerCase() === 'api.openai.com';
+  } catch {
+    return /(?:^|\/\/)api\.openai\.com(?:\/|:|$)/i.test(trimmed);
+  }
+}
+
+export function isResponsesOnlyOpenAiModel(modelId: string): boolean {
+  return RESPONSES_ONLY_OPENAI_MODEL_REGEX.test(modelId.trim());
+}
+
+export function isReasoningModel(model: Pick<PiModel<Api>, 'id' | 'reasoning'>): boolean {
+  return model.reasoning === true || OPENAI_REASONING_MODEL_ID_REGEX.test(model.id);
+}
+
 /**
  * Resolves a `@mariozechner/pi-ai` `Model<Api>` from a slot configuration, supporting
  * both built-in catalog models and custom / OpenAI-compatible gateway models.
@@ -380,50 +830,87 @@ export function convertRequestToPiContext(
 export function resolvePiModelForSlot(
   slotConfig: LLMSlotConfig,
   requestedMaxTokens?: number,
+  env?: Record<string, string | undefined>,
 ): PiModel<Api> {
   const provider = slotConfig.provider.trim();
   const modelId = slotConfig.model.trim();
-  const customBaseUrl = slotConfig.baseUrl.trim();
+  const customBaseUrl = resolveSlotCustomBaseUrl(provider, slotConfig.baseUrl, env);
   const effectiveMaxTokens = Math.max(slotConfig.maxTokens, requestedMaxTokens ?? 0);
+
+  const catalogProvider =
+    provider === 'gemini'
+      ? 'google'
+      : provider === 'openai-responses'
+        ? 'openai'
+        : provider;
 
   const lookupBuiltin = getModel as unknown as (
     p: string,
     m: string,
   ) => PiModel<Api> | undefined;
-  const builtin = lookupBuiltin(provider, modelId);
+  const exactBuiltInModel = lookupBuiltin(catalogProvider, modelId);
 
-  if (builtin) {
+  if (exactBuiltInModel) {
+    const cloned = structuredClone(exactBuiltInModel);
+    const resolvedBaseUrl = customBaseUrl ?? cloned.baseUrl;
+    let resolvedApi: Api = cloned.api;
+
+    // Third-party OpenAI-compatible gateways (OneAPI, SiliconFlow, LiteLLM, vLLM, DashScope)
+    // serve `/v1/chat/completions` and return 404 on `/v1/responses`. Switch built-in OpenAI
+    // models to `openai-completions` whenever `baseUrl` targets a non-official host, unless
+    // the model is strictly Responses-API-only or `provider: 'openai-responses'` was specified.
+    if (
+      provider === 'openai' &&
+      resolvedApi === 'openai-responses' &&
+      !isOfficialOpenAiBaseUrl(resolvedBaseUrl) &&
+      !isResponsesOnlyOpenAiModel(modelId)
+    ) {
+      resolvedApi = 'openai-completions';
+      delete (cloned as { compat?: unknown }).compat;
+    }
+
     return {
-      ...structuredClone(builtin),
-      ...(customBaseUrl.length > 0 ? { baseUrl: customBaseUrl } : {}),
-      maxTokens: Math.max(builtin.maxTokens, effectiveMaxTokens),
+      ...cloned,
+      api: resolvedApi,
+      baseUrl: resolvedBaseUrl,
+      maxTokens: Math.max(cloned.maxTokens, effectiveMaxTokens),
     };
   }
 
-  const providerCatalogModels = (
-    getModels as unknown as (p: KnownProvider) => PiModel<Api>[]
-  )(provider as KnownProvider);
+  const knownFallback = PROVIDER_FALLBACK_ENDPOINTS[provider];
+  const providerCatalogModels = knownFallback
+    ? []
+    : (getModels as unknown as (p: KnownProvider) => PiModel<Api>[])(
+        catalogProvider as KnownProvider,
+      );
   const templateModel = providerCatalogModels[0];
 
-  const fallbackSpec = PROVIDER_FALLBACK_ENDPOINTS[provider] ?? {
-    api: 'openai-completions' as Api,
-    baseUrl: 'https://api.openai.com/v1',
+  const fallbackSpec: ProviderEndpointSpec = knownFallback ?? {
+    api:
+      templateModel?.api && templateModel.api !== 'openai-responses'
+        ? templateModel.api
+        : ('openai-completions' as Api),
+    baseUrl: templateModel?.baseUrl || 'https://api.openai.com/v1',
+    contextWindow: 128_000,
+    maxTokens: 16_384,
     defaultEnvKeys: [],
+    baseUrlEnvKeys: [],
   };
 
-  const api: Api = templateModel?.api ?? fallbackSpec.api;
-  const baseUrl =
-    customBaseUrl.length > 0
-      ? customBaseUrl
-      : (templateModel?.baseUrl ?? fallbackSpec.baseUrl);
+  const resolvedProvider =
+    provider === 'gemini'
+      ? 'google'
+      : provider === 'openai-responses'
+        ? 'openai'
+        : provider;
 
   return {
     id: modelId,
     name: modelId,
-    api,
-    provider,
-    baseUrl,
-    reasoning: false,
+    api: fallbackSpec.api,
+    provider: resolvedProvider,
+    baseUrl: customBaseUrl ?? fallbackSpec.baseUrl,
+    reasoning: OPENAI_REASONING_MODEL_ID_REGEX.test(modelId),
     input: ['text', 'image'],
     cost: {
       input: 0,
@@ -431,8 +918,8 @@ export function resolvePiModelForSlot(
       cacheRead: 0,
       cacheWrite: 0,
     },
-    contextWindow: templateModel?.contextWindow ?? 128_000,
-    maxTokens: Math.max(effectiveMaxTokens, 4096),
+    contextWindow: fallbackSpec.contextWindow,
+    maxTokens: Math.max(effectiveMaxTokens, fallbackSpec.maxTokens),
   };
 }
 
@@ -686,8 +1173,9 @@ export class LLMRouterServiceImpl extends Service implements LLMRouterService {
 
       const streamFn: PiStreamTransport = this.options.piStreamFn ?? piStream;
       const sessionPrefix = this.options.sessionIdPrefix ?? 'kimino-slot';
+      const omitTemperature = isReasoningModel(model);
       const streamOptions: ProviderStreamOptions = {
-        temperature,
+        ...(omitTemperature ? {} : { temperature }),
         maxTokens,
         signal: scope.signal,
         cacheRetention: this.options.cacheRetention ?? 'short',
@@ -785,10 +1273,16 @@ export class LLMRouterServiceImpl extends Service implements LLMRouterService {
               emittedToolIds.add(tc.id);
               collectedToolCalls.push(tc);
               yield { type: 'tool_call', toolCall: tc };
+            } else if (tc.thoughtSignature) {
+              const existing = collectedToolCalls.find((c) => c.id === tc.id);
+              if (existing && !existing.thoughtSignature) {
+                existing.thoughtSignature = tc.thoughtSignature;
+              }
             }
           }
 
           const usage = mapUsage(event.message.usage);
+          const providerMessageMeta = buildProviderMessageMeta(event.message, model);
           terminalResponse = {
             slot: request.slot,
             provider: slotConfig.provider,
@@ -797,6 +1291,7 @@ export class LLMRouterServiceImpl extends Service implements LLMRouterService {
             toolCalls: collectedToolCalls,
             finishReason: mapFinishReason(event.message.stopReason, collectedToolCalls.length),
             ...(usage !== undefined ? { usage } : {}),
+            providerMessageMeta,
           };
           yield { type: 'done', response: terminalResponse };
           break;
@@ -881,12 +1376,17 @@ export class LLMRouterServiceImpl extends Service implements LLMRouterService {
     slotConfig: LLMSlotConfig,
     requestedMaxTokens?: number,
   ): PiModel<Api> {
+    const currentEnv = this.envResolver.getEnv();
     const slotOverride = this.options.slotModels?.[slot];
     if (slotOverride) {
-      const customBaseUrl = slotConfig.baseUrl.trim();
+      const customBaseUrl = resolveSlotCustomBaseUrl(
+        slotConfig.provider.trim(),
+        slotConfig.baseUrl,
+        currentEnv,
+      );
       return {
         ...slotOverride,
-        ...(customBaseUrl.length > 0 ? { baseUrl: customBaseUrl } : {}),
+        ...(customBaseUrl !== undefined ? { baseUrl: customBaseUrl } : {}),
       };
     }
 
@@ -895,7 +1395,7 @@ export class LLMRouterServiceImpl extends Service implements LLMRouterService {
       return hookResolved;
     }
 
-    return resolvePiModelForSlot(slotConfig, requestedMaxTokens);
+    return resolvePiModelForSlot(slotConfig, requestedMaxTokens, currentEnv);
   }
 
   private reportHealthySlot(slot: LLMSlot, slotConfig: LLMSlotConfig): void {

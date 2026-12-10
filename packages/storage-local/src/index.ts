@@ -2,12 +2,13 @@ import type { Context } from '@kimino/core';
 import {
   LocalStoragePlugin,
   PLUGIN_NAME,
+  inject,
   type LocalStoragePluginOptions,
 } from './plugin.js';
 
 export const PACKAGE_NAME = '@kimino/storage-local' as const;
 export const name = PLUGIN_NAME;
-export const inject: string[] = [];
+export { inject };
 
 export async function apply(
   ctx: Context,
@@ -35,6 +36,7 @@ export {
   DEFAULT_EMBEDDING_DIMENSIONS,
   SqliteStore,
   LocalDatabase,
+  createSqliteApprovalPersistenceAdapter,
   float32ToVecBuffer,
   toVecRowId,
   type SqliteStoreOptions,

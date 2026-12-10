@@ -76,7 +76,11 @@ export interface AttentionGateOptions {
  * - Listens to `'kimino/proactive-candidate'` so only `P0` penetrates quiet hours immediately
  */
 export class AttentionGateServiceImpl extends Service implements AttentionGateService {
-  static inject = [KIMINO_SERVICES.CONFIG, KIMINO_SERVICES.SOUL] as const;
+  static inject = [
+    KIMINO_SERVICES.CONFIG,
+    KIMINO_SERVICES.HEALTH,
+    KIMINO_SERVICES.SOUL,
+  ] as const;
 
   private readonly options: AttentionGateOptions;
   private readonly nowFn: () => Date;

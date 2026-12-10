@@ -68,6 +68,10 @@ function toPosixRelativePath(p: string): string {
   return p.split(path.sep).join('/').replace(/^\/+/, '');
 }
 
+function escapeSqliteLike(value: string): string {
+  return value.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+}
+
 function isAllowedIndexedRelativePath(posixRel: string): boolean {
   if (!posixRel.toLowerCase().endsWith('.md')) {
     return false;
@@ -455,7 +459,7 @@ export class LocalKnowledgeService implements KnowledgeService {
         ? `SELECT c.*, bm25(chunks_fts, 0.0, 0.0, 5.0, 3.0, 1.0, 2.0) AS bm25_score
            FROM chunks_fts
            JOIN chunks c ON c.rowid = chunks_fts.rowid
-           WHERE chunks_fts MATCH ? AND c.relative_path LIKE ?
+           WHERE chunks_fts MATCH ? AND c.relative_path LIKE ? ESCAPE '\\'
            ORDER BY bm25_score ASC
            LIMIT ?`
         : `SELECT c.*, bm25(chunks_fts, 0.0, 0.0, 5.0, 3.0, 1.0, 2.0) AS bm25_score
@@ -469,7 +473,7 @@ export class LocalKnowledgeService implements KnowledgeService {
         normalizedPrefix
           ? this.store.db
               .prepare(ftsSql)
-              .all(ftsQuery, `${normalizedPrefix}%`, candidateLimit * 2)
+              .all(ftsQuery, `${escapeSqliteLike(normalizedPrefix)}%`, candidateLimit * 2)
           : this.store.db.prepare(ftsSql).all(ftsQuery, candidateLimit * 2)
       ) as Array<ChunkRow & { bm25_score: number }>;
 

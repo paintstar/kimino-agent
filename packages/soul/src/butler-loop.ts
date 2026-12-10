@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto';
+import path from 'node:path';
 import {
   Context,
   KIMINO_SERVICES,
   Service,
+  sanitizeUntrustedBody,
   type ApprovalNumericCode,
   type ApprovalTicket,
   type ChannelId,
@@ -76,6 +78,175 @@ export interface ButlerLoopOptions {
   now?: () => Date;
 }
 
+const MAX_TOOL_CONTEXT_NOTE_CHARS = 1200;
+
+const OMITTED_LARGE_ARG_KEYS = new Set([
+  'markdownBody',
+  'proposedContent',
+  'textBody',
+  'html',
+]);
+
+const COMPACT_ENTITY_SCALAR_KEYS = [
+  'id',
+  'taskId',
+  'draftId',
+  'chunkId',
+  'proposalId',
+  'approvalToken',
+  'relativePath',
+  'title',
+  'subject',
+  'name',
+  'status',
+  'state',
+  'priority',
+  'dueAt',
+  'remindAt',
+  'snoozeUntil',
+  'startAt',
+  'endAt',
+  'accountId',
+  'driver',
+  'projectId',
+  'branchName',
+  'pendingApprovalToken',
+  'chattiness',
+  'pixelState',
+  'emotionSticker',
+  'hasConflict',
+] as const;
+
+function sanitizeCompactScalar(value: JsonValue, maxStrChars = 64): JsonValue | undefined {
+  if (value === null || typeof value === 'number' || typeof value === 'boolean') {
+    return value;
+  }
+  if (typeof value === 'string') {
+    const clean = sanitizeUntrustedBody(value).replace(/\s+/g, ' ').trim();
+    return truncateText(clean, maxStrChars);
+  }
+  return undefined;
+}
+
+function extractCompactEntityFields(obj: Record<string, unknown>): JsonObject {
+  const out: JsonObject = {};
+  for (const key of COMPACT_ENTITY_SCALAR_KEYS) {
+    if (!(key in obj) || obj[key] === undefined) {
+      continue;
+    }
+    const scalar = sanitizeCompactScalar(obj[key] as JsonValue);
+    if (scalar !== undefined) {
+      out[key] = scalar;
+    }
+  }
+  return out;
+}
+
+function summarizeCompactToolArgs(args: JsonObject): JsonObject {
+  const out: JsonObject = {};
+  let count = 0;
+  for (const [key, val] of Object.entries(args)) {
+    if (OMITTED_LARGE_ARG_KEYS.has(key) || val === undefined) {
+      continue;
+    }
+    if (count >= 6) {
+      break;
+    }
+    const scalar = sanitizeCompactScalar(val, 48);
+    if (scalar !== undefined) {
+      out[key] = scalar;
+      count += 1;
+      continue;
+    }
+    if (Array.isArray(val)) {
+      const compactItems = val
+        .slice(0, 3)
+        .map((item) => sanitizeCompactScalar(item, 32))
+        .filter((item): item is JsonValue => item !== undefined);
+      if (compactItems.length > 0) {
+        out[key] = compactItems;
+        count += 1;
+      }
+    }
+  }
+  return out;
+}
+
+function summarizeCompactToolResult(result: JsonValue): JsonValue {
+  const directScalar = sanitizeCompactScalar(result, 80);
+  if (directScalar !== undefined) {
+    return directScalar;
+  }
+  if (Array.isArray(result)) {
+    return { count: result.length };
+  }
+  if (result === null || typeof result !== 'object') {
+    return null;
+  }
+
+  const record = result as Record<string, unknown>;
+  const summary: JsonObject = {};
+
+  if (typeof record.ok === 'boolean') {
+    summary.ok = record.ok;
+  }
+  if (typeof record.error === 'string') {
+    summary.error = sanitizeCompactScalar(record.error, 96) ?? 'error';
+  }
+
+  Object.assign(summary, extractCompactEntityFields(record));
+
+  for (const nestedKey of ['task', 'event', 'draft', 'document', 'message'] as const) {
+    const nested = record[nestedKey];
+    if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
+      Object.assign(summary, extractCompactEntityFields(nested as Record<string, unknown>));
+    }
+  }
+
+  for (const listKey of ['tasks', 'events', 'messages', 'hits', 'projects'] as const) {
+    const listVal = record[listKey];
+    if (Array.isArray(listVal)) {
+      summary[`${listKey}Count`] = listVal.length;
+      const items = listVal
+        .slice(0, 5)
+        .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object' && !Array.isArray(item)))
+        .map((item) => extractCompactEntityFields(item))
+        .filter((item) => Object.keys(item).length > 0);
+      if (items.length > 0) {
+        summary[listKey] = items;
+      }
+    }
+  }
+
+  return summary;
+}
+
+function formatToolExecutionContextNote(
+  toolCallsExecuted: ExecutedToolRecord[],
+  maxChars: number = MAX_TOOL_CONTEXT_NOTE_CHARS,
+): string {
+  if (toolCallsExecuted.length === 0) {
+    return '';
+  }
+
+  const lines = toolCallsExecuted.map((call) => {
+    const compactArgs = summarizeCompactToolArgs(call.arguments);
+    const argsPart = Object.keys(compactArgs).length > 0 ? `(${JSON.stringify(compactArgs)})` : '';
+    const compactRes = summarizeCompactToolResult(call.result);
+    return `${call.name}${argsPart} => ${JSON.stringify(compactRes)}`;
+  });
+
+  const rawNote =
+    lines.length === 1
+      ? `[Tool Execution Context: ${lines[0]}]`
+      : `[Tool Execution Context:\n${lines.map((line) => `- ${line}`).join('\n')}]`;
+
+  if (rawNote.length <= maxChars) {
+    return rawNote;
+  }
+  return `${rawNote.slice(0, Math.max(1, maxChars - 4))}...]`;
+}
+
 /**
  * `ButlerLoopService` (`kimino.butler`) — Core interactive persona conversation & tool loop.
  *
@@ -86,6 +257,7 @@ export interface ButlerLoopOptions {
 export class ButlerLoopService extends Service {
   static inject = [
     KIMINO_SERVICES.CONFIG,
+    KIMINO_SERVICES.HEALTH,
     KIMINO_SERVICES.SOUL,
     KIMINO_SERVICES.ATTENTION,
   ] as const;
@@ -98,6 +270,7 @@ export class ButlerLoopService extends Service {
   private readonly maxSessions: number;
   private readonly nowFn: () => Date;
   private readonly sessionHistories = new Map<string, LLMMessage[]>();
+  private readonly sessionTurnQueues = new Map<string, Promise<unknown>>();
 
   constructor(ctx: Context, options: ButlerLoopOptions = {}) {
     super(ctx, KIMINO_BUTLER_SERVICE);
@@ -124,8 +297,13 @@ export class ButlerLoopService extends Service {
     ctx.effect(() => {
       return () => {
         this.sessionHistories.clear();
+        this.sessionTurnQueues.clear();
       };
     }, 'kimino.butler:dispose');
+  }
+
+  getActiveSessionQueueCount(): number {
+    return this.sessionTurnQueues.size;
   }
 
   getSessionHistory(channel: ChannelId, chatId: string): LLMMessage[] {
@@ -159,6 +337,43 @@ export class ButlerLoopService extends Service {
     const defaultLocalId = channel === 'webui' ? 'webui-local' : 'cli-local';
     const senderId = input.senderId ?? defaultLocalId;
     const chatId = input.chatId ?? (isLocalConsole ? defaultLocalId : senderId);
+    const sessionKey = `${channel}:${chatId}`;
+
+    return this.enqueueSessionTurn(sessionKey, () =>
+      this.executeTurnSerialized(input, {
+        isLocalConsole,
+        channel,
+        senderId,
+        chatId,
+        sessionKey,
+      }),
+    );
+  }
+
+  private enqueueSessionTurn<T>(sessionKey: string, fn: () => Promise<T>): Promise<T> {
+    const previous = this.sessionTurnQueues.get(sessionKey) ?? Promise.resolve();
+    const current = previous.catch(() => undefined).then(fn);
+    const tail = current.finally(() => {
+      if (this.sessionTurnQueues.get(sessionKey) === tail) {
+        this.sessionTurnQueues.delete(sessionKey);
+      }
+    });
+    void tail.catch(() => undefined);
+    this.sessionTurnQueues.set(sessionKey, tail);
+    return current;
+  }
+
+  private async executeTurnSerialized(
+    input: ButlerTurnInput,
+    resolved: {
+      isLocalConsole: boolean;
+      channel: ChannelId;
+      senderId: string;
+      chatId: string;
+      sessionKey: string;
+    },
+  ): Promise<ButlerTurnResult> {
+    const { isLocalConsole, channel, senderId, chatId, sessionKey } = resolved;
     const deliverToChannel = input.deliverToChannel ?? !isLocalConsole;
     const now = input.receivedAt ? new Date(input.receivedAt) : this.nowFn();
     const safeNow = Number.isNaN(now.getTime()) ? this.nowFn() : now;
@@ -224,11 +439,33 @@ export class ButlerLoopService extends Service {
       }
     }
 
-    // 3. Automatic Speech-to-Text (`kimino.speech`) for audio attachments
+    // 3. Automatic Speech-to-Text (`kimino.speech`) & non-empty attachment descriptor synthesis
     const effectiveText = await this.resolveEffectiveText(input.text, input.attachments);
+    const trimmedText = effectiveText.trim();
+
+    // Guard: if neither non-empty text nor any attachment exists, safely return without calling LLM or mutating history
+    if (!trimmedText) {
+      const soulForIdle = this.ctx.get(KIMINO_SERVICES.SOUL);
+      const idlePixelState: SoulPixelState =
+        (await soulForIdle?.getRuntimeState().catch(() => undefined))?.pixelState ?? 'idle_gaze';
+      const emptyOutbound: OutboundChannelMessage = {
+        channel,
+        chatId,
+        text: '',
+        markdown: true,
+        pixelStateBadge: idlePixelState,
+        ...(input.id ? { replyToMessageId: input.id } : {}),
+      };
+      return {
+        kind: 'reply',
+        replyText: '',
+        pixelStateBadge: idlePixelState,
+        toolCallsExecuted: [],
+        outboundMessage: emptyOutbound,
+      };
+    }
 
     // 4. Short Numeric Reply (`1` / `2` / `3`) Approval Fast-Path
-    const trimmedText = effectiveText.trim();
     if (/^[123]$/.test(trimmedText)) {
       const approval = this.ctx.get(KIMINO_SERVICES.APPROVAL);
       const numericCode = trimmedText as ApprovalNumericCode;
@@ -264,7 +501,6 @@ export class ButlerLoopService extends Service {
     // Switch pixel avatar state to `?` (thinking_question) while reasoning & calling tools
     await soul.setPixelState('thinking_question');
 
-    const sessionKey = `${channel}:${chatId}`;
     const history = this.sessionHistories.get(sessionKey) ?? [];
     const tools = this.toolset.getDefinitions();
 
@@ -309,6 +545,9 @@ export class ButlerLoopService extends Service {
           role: 'assistant',
           content: response.text ?? '',
           toolCalls: response.toolCalls,
+          ...(response.providerMessageMeta
+            ? { providerMessageMeta: response.providerMessageMeta }
+            : {}),
         });
 
         for (const call of response.toolCalls) {
@@ -363,8 +602,8 @@ export class ButlerLoopService extends Service {
         ? (turnState.resolvedStickerPath ?? soul.resolveStickerPath(turnState.emotionSticker))
         : undefined;
 
-      // Update bounded session conversation history
-      this.appendSessionTurn(sessionKey, effectiveText, replyText);
+      // Update bounded session conversation history (attaching compact tool ID context for next-turn references)
+      this.appendSessionTurn(sessionKey, effectiveText, replyText, toolCallsExecuted);
 
       // Append daily episodic summary (`daily/YYYY-MM-DD.md`)
       await this.appendDailyTurnSummary({
@@ -412,42 +651,58 @@ export class ButlerLoopService extends Service {
     baseText: string,
     attachments?: InboundAttachment[],
   ): Promise<string> {
-    const audioAttachments = (attachments ?? []).filter((att) => att.type === 'audio');
-    if (audioAttachments.length === 0) {
-      return baseText;
-    }
+    let combined = baseText;
+    const allAttachments = attachments ?? [];
+    const audioAttachments = allAttachments.filter((att) => att.type === 'audio');
 
-    const speech = this.ctx.get(KIMINO_SERVICES.SPEECH);
-    if (!speech) {
-      return baseText;
-    }
-
-    const transcripts: string[] = [];
-    for (const audio of audioAttachments) {
-      if (!audio.localPath) {
-        continue;
-      }
-      try {
-        const result = await speech.transcribeFile(audio.localPath, {
-          ...(audio.mimeType ? { mimeType: audio.mimeType } : {}),
-        });
-        if (result.text.trim()) {
-          transcripts.push(result.text.trim());
+    if (audioAttachments.length > 0) {
+      const speech = this.ctx.get(KIMINO_SERVICES.SPEECH);
+      if (speech) {
+        const transcripts: string[] = [];
+        for (const audio of audioAttachments) {
+          if (!audio.localPath) {
+            continue;
+          }
+          try {
+            const result = await speech.transcribeFile(audio.localPath, {
+              ...(audio.mimeType ? { mimeType: audio.mimeType } : {}),
+            });
+            if (result.text.trim()) {
+              transcripts.push(result.text.trim());
+            }
+          } catch (error) {
+            this.ctx.get(KIMINO_SERVICES.HEALTH)?.reportDegraded('kimino.butler:stt', error);
+          }
         }
-      } catch (error) {
-        this.ctx.get(KIMINO_SERVICES.HEALTH)?.reportDegraded('kimino.butler:stt', error);
+
+        if (transcripts.length > 0) {
+          const joinedAudio = transcripts.join(' ');
+          combined = !baseText.trim()
+            ? joinedAudio
+            : `${baseText.trim()}\n[语音转写] ${joinedAudio}`;
+        }
       }
     }
 
-    if (transcripts.length === 0) {
-      return baseText;
+    if (combined.trim().length > 0) {
+      return combined;
     }
 
-    const joinedAudio = transcripts.join(' ');
-    if (!baseText.trim()) {
-      return joinedAudio;
+    if (allAttachments.length > 0) {
+      const descriptions = allAttachments.map((att) => {
+        const rawName =
+          att.name?.trim() || (att.localPath ? path.basename(att.localPath) : undefined);
+        const safeName = rawName
+          ? sanitizeUntrustedBody(rawName).replace(/[\r\n]+/g, ' ').trim()
+          : undefined;
+        const safeMime = att.mimeType?.trim();
+        const details = [safeName, safeMime].filter(Boolean).join(', ');
+        return details ? `${att.type} (${details})` : att.type;
+      });
+      return `[用户发送了附件: ${descriptions.join('; ')}]`;
     }
-    return `${baseText.trim()}\n[语音转写] ${joinedAudio}`;
+
+    return '';
   }
 
   private async finishNumericApprovalTurn(params: {
@@ -514,7 +769,12 @@ export class ButlerLoopService extends Service {
     };
   }
 
-  private appendSessionTurn(sessionKey: string, userText: string, assistantText: string): void {
+  private appendSessionTurn(
+    sessionKey: string,
+    userText: string,
+    assistantText: string,
+    toolCallsExecuted: ExecutedToolRecord[] = [],
+  ): void {
     // Evict oldest session when exceeding maxSessions bound
     if (!this.sessionHistories.has(sessionKey) && this.sessionHistories.size >= this.maxSessions) {
       const oldestKey = this.sessionHistories.keys().next().value;
@@ -523,10 +783,15 @@ export class ButlerLoopService extends Service {
       }
     }
 
+    const toolNote = formatToolExecutionContextNote(toolCallsExecuted);
+    const storedAssistantContent = toolNote
+      ? `${assistantText}\n\n${toolNote}`
+      : assistantText;
+
     const existing = this.sessionHistories.get(sessionKey) ?? [];
     existing.push(
       { role: 'user', content: userText },
-      { role: 'assistant', content: assistantText },
+      { role: 'assistant', content: storedAssistantContent },
     );
 
     const maxMessages = Math.max(2, this.maxHistoryTurns * 2);

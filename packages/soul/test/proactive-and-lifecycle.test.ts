@@ -12,7 +12,7 @@ import {
   type TodoService,
   type TodoTask,
 } from '@kimino/core';
-import { KIMINO_PROACTIVE_SERVICE, SoulPlugin } from '../src/index.js';
+import { KIMINO_PROACTIVE_SERVICE, ProactiveEngine, SoulPlugin } from '../src/index.js';
 
 function countActiveTimers(): number {
   return process.getActiveResourcesInfo().filter((name) => name === 'Timeout').length;
@@ -259,5 +259,91 @@ describe('ProactiveEngine & Cordis Plugin Lifecycle (zero leaked croner / timer 
     // Stop host -> 100% of timers return to exact baseline
     await host.stop();
     expect(countActiveTimers()).toBe(baselineBeforeHost);
+  });
+
+  it('rolls back Nightly Dream target date to the previous calendar day when triggered post-midnight (e.g. 03:30 local time) and declares explicit Cordis inject (P1-5, P2-6)', async () => {
+    expect(ProactiveEngine.inject).toContain(KIMINO_SERVICES.CONFIG);
+    expect(ProactiveEngine.inject).toContain(KIMINO_SERVICES.HEALTH);
+    expect(ProactiveEngine.inject).toContain(KIMINO_SERVICES.SOUL);
+    expect(ProactiveEngine.inject).toContain(KIMINO_SERVICES.ATTENTION);
+
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kimino-dream-rollback-test-'));
+    tempDirs.push(tempDir);
+    const vaultDir = path.join(tempDir, 'vault');
+    const runtimeDir = path.join(tempDir, 'runtime');
+
+    // 2026-12-09T19:30:00.000Z == 2026-12-10 03:30:00 in Asia/Shanghai (post-midnight early morning!)
+    const postMidnight0330 = new Date('2026-12-09T19:30:00.000Z');
+
+    // Pre-seed yesterday's daily log (2026-12-09.md) that must be consolidated at 03:30 on 2026-12-10
+    const dailyDir = path.join(vaultDir, 'daily');
+    fs.mkdirSync(dailyDir, { recursive: true });
+    const yesterdayLogPath = path.join(dailyDir, '2026-12-09.md');
+    fs.writeFileSync(
+      yesterdayLogPath,
+      '# 2026-12-09 日常情景记录\n\n- [22:15] 晚上一起校对了 Stage 2B 的缓存前缀与存储锁方案。\n',
+      'utf8',
+    );
+
+    const capturedPrompts: string[] = [];
+    const mockLlm: LLMRouterService = {
+      async generate(req) {
+        const userMsg = req.messages.find((m) => m.role === 'user')?.content ?? '';
+        capturedPrompts.push(userMsg);
+        return {
+          slot: req.slot,
+          provider: 'mock',
+          model: 'mock-dream',
+          text: JSON.stringify({
+            summary: '凌晨三点半替你把昨天（12-09）的夜晚记忆妥善收好啦，晚安好梦～',
+          }),
+          toolCalls: [],
+          finishReason: 'stop',
+        };
+      },
+      async *stream(): AsyncIterable<LLMStreamChunk> {},
+      getSlotModelInfo(slot) {
+        return { provider: 'mock', model: slot };
+      },
+    };
+
+    const host = new KiminoHost({
+      configOptions: {
+        homeDir: tempDir,
+        env: {},
+        configObject: {
+          timezone: 'Asia/Shanghai',
+          paths: {
+            vaultDir,
+            runtimeDir,
+            dbPath: path.join(runtimeDir, 'kimino.db'),
+            statePath: path.join(runtimeDir, 'state.json'),
+          },
+        },
+      },
+    });
+    await host.start();
+    host.ctx.provide(KIMINO_SERVICES.LLM, mockLlm);
+
+    await host.registerPlugin(SoulPlugin, {
+      homeDir: tempDir,
+      now: () => postMidnight0330,
+      proactive: { enableSchedules: false },
+    });
+
+    const proactive = host.ctx.get(KIMINO_PROACTIVE_SERVICE)!;
+
+    // Invoke without targetDate (exact code path of the 03:00 / 03:30 Cron job)
+    const dreamResult = await proactive.triggerNightlyDream();
+    expect(dreamResult).not.toBeNull();
+    expect(capturedPrompts).toHaveLength(1);
+    expect(capturedPrompts[0]).toContain('目标日期：2026-12-09');
+    expect(capturedPrompts[0]).toContain('晚上一起校对了 Stage 2B 的缓存前缀与存储锁方案');
+
+    // Dream reflection appended to 2026-12-09.md, NOT creating a premature 2026-12-10.md dream file
+    expect(fs.readFileSync(yesterdayLogPath, 'utf8')).toContain('12-09');
+    expect(fs.existsSync(path.join(dailyDir, '2026-12-10.md'))).toBe(false);
+
+    await host.stop();
   });
 });

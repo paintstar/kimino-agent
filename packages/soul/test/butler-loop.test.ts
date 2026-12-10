@@ -715,4 +715,338 @@ describe('ButlerLoopService (IM pairing gate, STT, numeric approval shortcut, to
     expect(mailOutput).toContain('[escaped:untrusted_external_content]');
     expect(mailOutput).toContain('[escaped:system]');
   });
+
+  it('forwards providerMessageMeta in multi-round tool calls (P0-2), protects pure image/empty text inputs, and serializes concurrent same-session turns (P1-2)', async () => {
+    const seenRequests: LLMGenerateRequest[] = [];
+    let releaseSlowTurn1!: () => void;
+    const slowTurn1Gate = new Promise<void>((resolve) => {
+      releaseSlowTurn1 = resolve;
+    });
+    const executionOrder: string[] = [];
+
+    const mockLlm: LLMRouterService = {
+      async generate(req: LLMGenerateRequest): Promise<LLMGenerateResponse> {
+        seenRequests.push(structuredClone(req));
+        const lastUser = [...req.messages].reverse().find((m) => m.role === 'user');
+        const userContent = lastUser?.content ?? '';
+
+        // Ensure NO message sent to LLM ever has empty content when user sent pure attachment
+        expect(userContent.trim().length).toBeGreaterThan(0);
+
+        if (userContent.includes('并发消息-1')) {
+          executionOrder.push('start-1');
+          await slowTurn1Gate;
+          executionOrder.push('end-1');
+          return {
+            slot: 'chat',
+            provider: 'mock',
+            model: 'mock-chat',
+            text: '第一条消息处理完毕～',
+            finishReason: 'stop',
+            toolCalls: [],
+          };
+        }
+
+        if (userContent.includes('并发消息-2')) {
+          executionOrder.push('start-2');
+          executionOrder.push('end-2');
+          return {
+            slot: 'chat',
+            provider: 'mock',
+            model: 'mock-chat',
+            text: '第二条消息紧接着处理好啦～',
+            finishReason: 'stop',
+            toolCalls: [],
+          };
+        }
+
+        // Multi-round tool call testing providerMessageMeta passthrough
+        const hasToolResult = req.messages.some((m) => m.role === 'tool');
+        if (!hasToolResult) {
+          return {
+            slot: 'chat',
+            provider: 'google',
+            model: 'gemini-3-pro',
+            text: '',
+            finishReason: 'tool_calls',
+            toolCalls: [
+              {
+                id: 'tc_sig_1',
+                name: 'soul_express',
+                arguments: { pixelState: 'jumping_celebrate' },
+                thoughtSignature: 'sig_call_level',
+              },
+            ],
+            providerMessageMeta: {
+              thoughtSignature: 'sig_msg_level_xyz',
+              thinkingBlocks: [{ type: 'thinking', text: 'internal reasoning' }],
+            },
+          };
+        }
+
+        return {
+          slot: 'chat',
+          provider: 'google',
+          model: 'gemini-3-pro',
+          text: '看到你发的照片啦！',
+          finishReason: 'stop',
+          toolCalls: [],
+        };
+      },
+      async *stream(): AsyncIterable<LLMStreamChunk> {},
+      getSlotModelInfo() {
+        return { provider: 'google', model: 'gemini-3-pro' };
+      },
+    };
+
+    host.ctx.provide(KIMINO_SERVICES.LLM, mockLlm);
+    await host.registerPlugin(SoulPlugin, {
+      homeDir: tempDir,
+      proactive: { enableSchedules: false },
+    });
+
+    const butler = host.ctx.get(KIMINO_BUTLER_SERVICE)!;
+
+    // 1. Completely blank text with NO attachments -> early safe return without calling LLM or polluting history
+    const blankRes = await butler.handleTurn({
+      channel: 'feishu',
+      senderId: 'ou_family_owner',
+      chatId: 'oc_owner_dm',
+      text: '   \n\t  ',
+      deliverToChannel: false,
+    });
+    expect(blankRes.replyText).toBe('');
+    expect(seenRequests).toHaveLength(0);
+    expect(butler.getSessionHistory('feishu', 'oc_owner_dm')).toHaveLength(0);
+
+    // 2. Pure image attachment with empty text -> synthesizes structured attachment descriptor & preserves providerMessageMeta on step 2
+    const imgRes = await butler.handleTurn({
+      channel: 'feishu',
+      senderId: 'ou_family_owner',
+      chatId: 'oc_owner_dm',
+      text: '',
+      attachments: [
+        {
+          type: 'image',
+          name: 'photo.jpg',
+          mimeType: 'image/jpeg',
+        },
+      ],
+      deliverToChannel: false,
+    });
+    expect(imgRes.replyText).toBe('看到你发的照片啦！');
+    expect(seenRequests).toHaveLength(2);
+    const step1UserMsg = seenRequests[0]!.messages[seenRequests[0]!.messages.length - 1]!;
+    expect(step1UserMsg.content).toContain('[用户发送了附件: image (photo.jpg, image/jpeg)]');
+
+    const step2AssistantMsg = seenRequests[1]!.messages.find(
+      (m) => m.role === 'assistant' && (m.toolCalls?.length ?? 0) > 0,
+    );
+    expect(step2AssistantMsg?.providerMessageMeta).toEqual({
+      thoughtSignature: 'sig_msg_level_xyz',
+      thinkingBlocks: [{ type: 'thinking', text: 'internal reasoning' }],
+    });
+
+    // 3. Concurrent handleTurn calls on the same sessionKey execute strictly in serial order and clean up queue Map
+    const p1 = butler.handleTurn({
+      channel: 'feishu',
+      senderId: 'ou_family_owner',
+      chatId: 'oc_serial_chat',
+      text: '并发消息-1',
+      deliverToChannel: false,
+    });
+    const p2 = butler.handleTurn({
+      channel: 'feishu',
+      senderId: 'ou_family_owner',
+      chatId: 'oc_serial_chat',
+      text: '并发消息-2',
+      deliverToChannel: false,
+    });
+
+    // Wait a tick to ensure p2 would have overtaken p1 if there were no session lock
+    await new Promise((r) => setTimeout(r, 20));
+    expect(executionOrder).toEqual(['start-1']);
+    expect(butler.getActiveSessionQueueCount()).toBe(1);
+
+    releaseSlowTurn1();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(r1.replyText).toBe('第一条消息处理完毕～');
+    expect(r2.replyText).toBe('第二条消息紧接着处理好啦～');
+    expect(executionOrder).toEqual(['start-1', 'end-1', 'start-2', 'end-2']);
+    expect(butler.getActiveSessionQueueCount()).toBe(0);
+
+    // Turn 2 saw Turn 1's completed history
+    const turn2Req = seenRequests[seenRequests.length - 1]!;
+    expect(
+      turn2Req.messages.some(
+        (m) => m.role === 'assistant' && m.content.includes('第一条消息处理完毕～'),
+      ),
+    ).toBe(true);
+  });
+
+  it('retains compact tool entity IDs in sessionHistories across turns while keeping user-facing replyText clean (P1-4)', async () => {
+    const tasks = new Map<string, TodoTask>();
+    const mockTodo: TodoService = {
+      async create(input) {
+        const created: TodoTask = {
+          id: 'todo_entity_id_7788',
+          title: input.title,
+          priority: input.priority ?? 'P2',
+          status: 'todo',
+          sourceType: 'im',
+          createdAt: '2026-12-09T10:00:00.000Z',
+          updatedAt: '2026-12-09T10:00:00.000Z',
+        };
+        tasks.set(created.id, created);
+        return created;
+      },
+      async getById(id) {
+        return tasks.get(id) ?? null;
+      },
+      async list() {
+        return [];
+      },
+      async update() {
+        throw new Error('unused');
+      },
+      async complete() {
+        throw new Error('unused');
+      },
+      async snooze(id, snoozeUntil) {
+        const found = tasks.get(id);
+        if (!found) {
+          throw new Error(`Task not found: ${id}`);
+        }
+        found.snoozeUntil = snoozeUntil;
+        return found;
+      },
+      async cancel() {
+        throw new Error('unused');
+      },
+      async listDueReminders() {
+        return [];
+      },
+      async exportMarkdownView() {
+        return '';
+      },
+    };
+
+    let turnNumber = 0;
+    let roundInTurn = 0;
+    const mockLlm: LLMRouterService = {
+      async generate(req: LLMGenerateRequest): Promise<LLMGenerateResponse> {
+        const hasTool = req.messages.some((m) => m.role === 'tool');
+        if (!hasTool) {
+          turnNumber += 1;
+          roundInTurn = 1;
+        } else {
+          roundInTurn += 1;
+        }
+
+        if (turnNumber === 1 && roundInTurn === 1) {
+          return {
+            slot: 'chat',
+            provider: 'mock',
+            model: 'mock-chat',
+            text: '',
+            finishReason: 'tool_calls',
+            toolCalls: [
+              {
+                id: 'tc_create_todo',
+                name: 'todo_create',
+                arguments: { title: '买手冲咖啡滤纸', priority: 'P2' },
+              },
+            ],
+          };
+        }
+
+        if (turnNumber === 1 && roundInTurn === 2) {
+          // Natural spoken reply intentionally omits the internal ID `todo_entity_id_7788`
+          return {
+            slot: 'chat',
+            provider: 'mock',
+            model: 'mock-chat',
+            text: '好嘞，买手冲咖啡滤纸的待办已经帮你记下啦！',
+            finishReason: 'stop',
+            toolCalls: [],
+          };
+        }
+
+        if (turnNumber === 2 && roundInTurn === 1) {
+          // Extract the exact entity ID solely from the historical assistant message's `[Tool Execution Context: ...]`
+          const prevAssistant = req.messages.find(
+            (m) => m.role === 'assistant' && m.content.includes('[Tool Execution Context:'),
+          );
+          expect(prevAssistant).toBeDefined();
+          const idMatch = /"id":"(todo_entity_id_[0-9]+)"/.exec(prevAssistant!.content);
+          expect(idMatch?.[1]).toBe('todo_entity_id_7788');
+
+          return {
+            slot: 'chat',
+            provider: 'mock',
+            model: 'mock-chat',
+            text: '',
+            finishReason: 'tool_calls',
+            toolCalls: [
+              {
+                id: 'tc_snooze_todo',
+                name: 'todo_snooze',
+                arguments: {
+                  id: idMatch![1]!,
+                  snoozeUntil: '2026-12-10T09:00:00.000Z',
+                },
+              },
+            ],
+          };
+        }
+
+        return {
+          slot: 'chat',
+          provider: 'mock',
+          model: 'mock-chat',
+          text: '没问题，已经把刚才建的买滤纸待办延后到明天早上提醒啰～',
+          finishReason: 'stop',
+          toolCalls: [],
+        };
+      },
+      async *stream(): AsyncIterable<LLMStreamChunk> {},
+      getSlotModelInfo() {
+        return { provider: 'mock', model: 'mock-chat' };
+      },
+    };
+
+    host.ctx.provide(KIMINO_SERVICES.TODO, mockTodo);
+    host.ctx.provide(KIMINO_SERVICES.LLM, mockLlm);
+    await host.registerPlugin(SoulPlugin, {
+      homeDir: tempDir,
+      proactive: { enableSchedules: false },
+    });
+
+    const butler = host.ctx.get(KIMINO_BUTLER_SERVICE)!;
+
+    const turn1 = await butler.handleTurn({
+      channel: 'cli',
+      chatId: 'cross_turn_chat',
+      text: '帮我建个待办：买手冲咖啡滤纸',
+    });
+    // User-visible replyText and outboundMessage MUST remain clean spoken prose
+    expect(turn1.replyText).toBe('好嘞，买手冲咖啡滤纸的待办已经帮你记下啦！');
+    expect(turn1.replyText).not.toContain('Tool Execution Context');
+    expect(turn1.outboundMessage.text).not.toContain('Tool Execution Context');
+
+    // Internal sessionHistories carries the compact tool ID note
+    const historyAfterTurn1 = butler.getSessionHistory('cli', 'cross_turn_chat');
+    expect(historyAfterTurn1).toHaveLength(2);
+    expect(historyAfterTurn1[1]!.content).toContain('[Tool Execution Context: todo_create');
+    expect(historyAfterTurn1[1]!.content).toContain('todo_entity_id_7788');
+
+    // Turn 2 references "把刚才建的待办改到明天" and resolves exact ID from history
+    const turn2 = await butler.handleTurn({
+      channel: 'cli',
+      chatId: 'cross_turn_chat',
+      text: '把刚才建的待办改到明天早上九点提醒我',
+    });
+    expect(turn2.replyText).toContain('延后到明天早上');
+    expect(tasks.get('todo_entity_id_7788')?.snoozeUntil).toBe('2026-12-10T09:00:00.000Z');
+  });
 });

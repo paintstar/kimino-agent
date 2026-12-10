@@ -12,6 +12,7 @@ import {
   expandHomePath,
   wrapUntrustedExternalContent,
   type ApprovalServiceContract,
+  type ApprovalTicket,
   type ChannelId,
   type KiminoConfig,
   type SoulEmotionTag,
@@ -143,13 +144,21 @@ function parseDreamResponse(
  * and `Nightly Dream` synthesis via the `dream` LLM slot.
  */
 export class SoulServiceImpl extends Service implements SoulService {
-  static inject = [KIMINO_SERVICES.CONFIG, KIMINO_SERVICES.APPROVAL] as const;
+  static inject = [
+    KIMINO_SERVICES.CONFIG,
+    KIMINO_SERVICES.HEALTH,
+    KIMINO_SERVICES.APPROVAL,
+  ] as const;
 
   private readonly options: SoulServiceOptions;
   private readonly nowFn: () => Date;
   private readonly proposals = new Map<string, SoulPatchProposal>();
+  private readonly pendingPatchLinkage = new Map<string, { token: string; cancelled: boolean }>();
+  private readonly autoAppliedTokens = new Map<string, string>();
+  private readonly inFlightAutoApplies = new Map<string, Promise<void>>();
   private runtimeStateCache: SoulRuntimeState;
   private stateWriteChain: Promise<void> = Promise.resolve();
+  private disposed = false;
 
   constructor(ctx: Context, options: SoulServiceOptions = {}) {
     super(ctx, KIMINO_SERVICES.SOUL);
@@ -160,8 +169,20 @@ export class SoulServiceImpl extends Service implements SoulService {
     ensureSoulFilesSeeded(cfg.paths.vaultDir, options.soulTemplatesDir);
     this.runtimeStateCache = this.loadOrInitRuntimeStateSync();
 
+    const disposeApprovalListener = ctx.on('kimino/approval-resolved', (ticket) => {
+      this.onApprovalResolved(ticket);
+    });
+
     ctx.effect(() => {
       return () => {
+        this.disposed = true;
+        disposeApprovalListener();
+        for (const entry of this.pendingPatchLinkage.values()) {
+          entry.cancelled = true;
+        }
+        this.pendingPatchLinkage.clear();
+        this.inFlightAutoApplies.clear();
+        this.autoAppliedTokens.clear();
         this.proposals.clear();
       };
     }, 'kimino.soul:dispose');
@@ -342,6 +363,29 @@ export class SoulServiceImpl extends Service implements SoulService {
   }
 
   async applySoulPatch(proposalId: string, approvalToken: string): Promise<void> {
+    this.cancelPendingPatchLinkage(proposalId, approvalToken);
+
+    const inflightKey = `${proposalId}:${approvalToken}`;
+    const inflight = this.inFlightAutoApplies.get(inflightKey);
+    if (inflight) {
+      await inflight;
+      this.autoAppliedTokens.delete(proposalId);
+      return;
+    }
+
+    if (this.autoAppliedTokens.get(proposalId) === approvalToken) {
+      this.autoAppliedTokens.delete(proposalId);
+      return;
+    }
+
+    await this.executeApplySoulPatch(proposalId, approvalToken, false);
+  }
+
+  private async executeApplySoulPatch(
+    proposalId: string,
+    approvalToken: string,
+    isAutoLinkage: boolean,
+  ): Promise<void> {
     const approval = this.requireApprovalService();
 
     // Pre-verify ticket state so forged, pending, rejected, expired, consumed,
@@ -385,6 +429,90 @@ export class SoulServiceImpl extends Service implements SoulService {
     // Only after physical ticket consumption succeeds may `SOUL.md` be written
     await atomicWriteFile(this.resolveSoulFilePath('SOUL.md'), proposal.proposedContent);
     this.proposals.delete(proposalId);
+
+    if (isAutoLinkage) {
+      if (this.autoAppliedTokens.size >= 64) {
+        const oldestKey = this.autoAppliedTokens.keys().next().value;
+        if (oldestKey !== undefined) {
+          this.autoAppliedTokens.delete(oldestKey);
+        }
+      }
+      this.autoAppliedTokens.set(proposalId, approvalToken);
+    } else {
+      this.autoAppliedTokens.delete(proposalId);
+    }
+  }
+
+  private onApprovalResolved(ticket: ApprovalTicket): void {
+    if (this.disposed || ticket.actionType !== 'soul_edit') {
+      return;
+    }
+
+    const proposalId =
+      typeof ticket.payload.proposalId === 'string' ? ticket.payload.proposalId : undefined;
+    if (!proposalId) {
+      return;
+    }
+
+    const proposal = this.proposals.get(proposalId);
+    if (!proposal || proposal.approvalToken !== ticket.token) {
+      return;
+    }
+
+    if (ticket.status === 'rejected' || ticket.status === 'expired') {
+      this.cancelPendingPatchLinkage(proposalId, ticket.token);
+      this.proposals.delete(proposalId);
+      return;
+    }
+
+    if (ticket.status !== 'approved') {
+      return;
+    }
+
+    this.cancelPendingPatchLinkage(proposalId, ticket.token);
+    const entry = { token: ticket.token, cancelled: false };
+    this.pendingPatchLinkage.set(proposalId, entry);
+
+    queueMicrotask(() => {
+      if (this.disposed || entry.cancelled) {
+        return;
+      }
+      if (this.pendingPatchLinkage.get(proposalId) === entry) {
+        this.pendingPatchLinkage.delete(proposalId);
+      }
+      this.runAutoApplyLinkage(proposalId, ticket.token);
+    });
+  }
+
+  private runAutoApplyLinkage(proposalId: string, approvalToken: string): void {
+    const inflightKey = `${proposalId}:${approvalToken}`;
+    const task = this.executeApplySoulPatch(proposalId, approvalToken, true).finally(() => {
+      if (this.inFlightAutoApplies.get(inflightKey) === task) {
+        this.inFlightAutoApplies.delete(inflightKey);
+      }
+    });
+    this.inFlightAutoApplies.set(inflightKey, task);
+    void task.catch((error) => {
+      this.ctx
+        .get(KIMINO_SERVICES.HEALTH)
+        ?.reportDegraded('kimino.soul:auto-apply-patch', error);
+    });
+  }
+
+  private cancelPendingPatchLinkage(proposalId: string, approvalToken?: string): void {
+    const direct = this.pendingPatchLinkage.get(proposalId);
+    if (direct) {
+      direct.cancelled = true;
+      this.pendingPatchLinkage.delete(proposalId);
+    }
+    if (approvalToken) {
+      for (const [key, entry] of this.pendingPatchLinkage.entries()) {
+        if (entry.token === approvalToken) {
+          entry.cancelled = true;
+          this.pendingPatchLinkage.delete(key);
+        }
+      }
+    }
   }
 
   async runNightlyDream(

@@ -6,8 +6,12 @@ import type {
   AcgEventType,
   AcgGameId,
   ApprovalActionType,
+  ApprovalPersistenceAdapter,
+  ApprovalPromptOption,
+  ApprovalTicketPersistenceRecord,
   ApprovalTicketStatus,
   BillingCycle,
+  JsonObject,
   MailCategory,
   PriorityTier,
   TaskSourceType,
@@ -176,6 +180,12 @@ export interface SqliteStoreOptions {
   dbPath: string;
   /** Initial vector dimension for `chunks_vec` (`config.embedding.dimensions`, default `1024`). */
   embeddingDimensions?: number;
+  /**
+   * When `true`, opens an existing SQLite database in strict read-only probe mode
+   * (`{ readonly: true, fileMustExist: true }`), skipping write PRAGMAs, DDL migrations,
+   * `storage_meta` writes, and `ensureVectorDimensions` (`chunks_vec` is never dropped).
+   */
+  readonly?: boolean;
 }
 
 /**
@@ -207,27 +217,36 @@ export function toVecRowId(rowid: number | bigint): bigint {
  */
 export class SqliteStore {
   readonly dbPath: string;
+  readonly isReadonly: boolean;
   private readonly rawDb: Database.Database;
   private currentDimensions: number;
   private closed = false;
 
   constructor(options: SqliteStoreOptions) {
     this.dbPath = options.dbPath === ':memory:' ? ':memory:' : path.resolve(options.dbPath);
+    this.isReadonly = options.readonly === true;
     const initialDimensions = options.embeddingDimensions ?? DEFAULT_EMBEDDING_DIMENSIONS;
     if (!Number.isInteger(initialDimensions) || initialDimensions <= 0) {
       throw new RangeError(`embeddingDimensions must be a positive integer, got ${initialDimensions}`);
     }
     this.currentDimensions = initialDimensions;
 
-    if (this.dbPath !== ':memory:') {
+    if (!this.isReadonly && this.dbPath !== ':memory:') {
       fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
     }
 
-    this.rawDb = new Database(this.dbPath);
+    this.rawDb = this.isReadonly
+      ? new Database(this.dbPath, { readonly: true, fileMustExist: true })
+      : new Database(this.dbPath);
     try {
-      this.configurePragmas();
-      sqliteVec.load(this.rawDb);
-      this.runMigrations(initialDimensions);
+      if (this.isReadonly) {
+        sqliteVec.load(this.rawDb);
+        this.detectExistingDimensionsReadonly();
+      } else {
+        this.configurePragmas();
+        sqliteVec.load(this.rawDb);
+        this.runMigrations(initialDimensions);
+      }
     } catch (error) {
       this.rawDb.close();
       this.closed = true;
@@ -322,6 +341,9 @@ export class SqliteStore {
     if (!Number.isInteger(dimensions) || dimensions <= 0) {
       throw new RangeError(`embeddingDimensions must be a positive integer, got ${dimensions}`);
     }
+    if (this.isReadonly) {
+      return false;
+    }
 
     const masterRow = this.rawDb
       .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'chunks_vec'")
@@ -368,6 +390,13 @@ export class SqliteStore {
   }
 
   /**
+   * Creates an `ApprovalPersistenceAdapter` backed by the SQLite `approval_tickets` table.
+   */
+  createApprovalPersistenceAdapter(): ApprovalPersistenceAdapter {
+    return createSqliteApprovalPersistenceAdapter(this);
+  }
+
+  /**
    * Idempotently closes the underlying SQLite connection.
    */
   close(): void {
@@ -383,6 +412,34 @@ export class SqliteStore {
   private assertOpen(): void {
     if (this.closed || !this.rawDb.open) {
       throw new Error(`SqliteStore connection is closed (${this.dbPath})`);
+    }
+  }
+
+  private detectExistingDimensionsReadonly(): void {
+    try {
+      const masterRow = this.rawDb
+        .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'chunks_vec'")
+        .get() as { sql: string | null } | undefined;
+      const sqlDim = masterRow?.sql
+        ? Number(masterRow.sql.match(/float\[(\d+)\]/i)?.[1] ?? NaN)
+        : NaN;
+      if (Number.isInteger(sqlDim) && sqlDim > 0) {
+        this.currentDimensions = sqlDim;
+        return;
+      }
+
+      const metaTable = this.rawDb
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'storage_meta'")
+        .get();
+      if (metaTable) {
+        const storedMetaDim = this.getMeta('embedding_dimensions');
+        const parsedMetaDim = storedMetaDim ? Number(storedMetaDim) : NaN;
+        if (Number.isInteger(parsedMetaDim) && parsedMetaDim > 0) {
+          this.currentDimensions = parsedMetaDim;
+        }
+      }
+    } catch {
+      // Keep initialDimensions fallback when probing empty/uninitialized databases
     }
   }
 
@@ -580,6 +637,159 @@ export class SqliteStore {
     this.setMeta('schema_version', SCHEMA_VERSION);
     this.ensureVectorDimensions(dimensions);
   }
+}
+
+export function createSqliteApprovalPersistenceAdapter(
+  store: SqliteStore,
+): ApprovalPersistenceAdapter {
+  return {
+    loadAll(): ApprovalTicketPersistenceRecord[] {
+      if (!store.isOpen) {
+        return [];
+      }
+      const rows = store.db
+        .prepare('SELECT * FROM approval_tickets ORDER BY created_at ASC')
+        .all() as ApprovalTicketRow[];
+
+      return rows.map((row) => {
+        let payload: JsonObject = {};
+        try {
+          const parsed = JSON.parse(row.payload_json) as unknown;
+          if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            payload = parsed as JsonObject;
+          }
+        } catch {
+          payload = {};
+        }
+
+        let options: ApprovalPromptOption[] = [];
+        try {
+          const parsed = JSON.parse(row.options_json) as unknown;
+          if (Array.isArray(parsed)) {
+            options = parsed as ApprovalPromptOption[];
+          }
+        } catch {
+          options = [];
+        }
+
+        return {
+          token: row.token,
+          actionType: row.action_type,
+          summary: row.summary,
+          payload,
+          options,
+          status: row.status,
+          ...(row.bound_channel !== null ? { boundChannel: row.bound_channel } : {}),
+          ...(row.bound_sender_id !== null ? { boundSenderId: row.bound_sender_id } : {}),
+          createdAt: row.created_at,
+          expiresAt: row.expires_at,
+          ...(row.resolved_at !== null ? { resolvedAt: row.resolved_at } : {}),
+          ...(row.resolved_by_channel !== null
+            ? { resolvedByChannel: row.resolved_by_channel }
+            : {}),
+          ...(row.resolved_by_sender_id !== null
+            ? { resolvedBySenderId: row.resolved_by_sender_id }
+            : {}),
+          ...(row.selected_option_key !== null
+            ? { selectedOptionKey: row.selected_option_key }
+            : {}),
+          ...(row.resolution_note !== null ? { resolutionNote: row.resolution_note } : {}),
+          ...(row.consumed_at !== null ? { consumedAt: row.consumed_at } : {}),
+        };
+      });
+    },
+
+    upsert(record: ApprovalTicketPersistenceRecord): void {
+      if (!store.isOpen || store.isReadonly) {
+        return;
+      }
+      store.db
+        .prepare(
+          `INSERT INTO approval_tickets (
+             token,
+             action_type,
+             summary,
+             payload_json,
+             options_json,
+             status,
+             bound_channel,
+             bound_sender_id,
+             created_at,
+             expires_at,
+             resolved_at,
+             resolved_by_channel,
+             resolved_by_sender_id,
+             selected_option_key,
+             resolution_note,
+             consumed_at
+           ) VALUES (
+             @token,
+             @action_type,
+             @summary,
+             @payload_json,
+             @options_json,
+             @status,
+             @bound_channel,
+             @bound_sender_id,
+             @created_at,
+             @expires_at,
+             @resolved_at,
+             @resolved_by_channel,
+             @resolved_by_sender_id,
+             @selected_option_key,
+             @resolution_note,
+             @consumed_at
+           )
+           ON CONFLICT(token) DO UPDATE SET
+             action_type = excluded.action_type,
+             summary = excluded.summary,
+             payload_json = excluded.payload_json,
+             options_json = excluded.options_json,
+             status = excluded.status,
+             bound_channel = excluded.bound_channel,
+             bound_sender_id = excluded.bound_sender_id,
+             created_at = excluded.created_at,
+             expires_at = excluded.expires_at,
+             resolved_at = excluded.resolved_at,
+             resolved_by_channel = excluded.resolved_by_channel,
+             resolved_by_sender_id = excluded.resolved_by_sender_id,
+             selected_option_key = excluded.selected_option_key,
+             resolution_note = excluded.resolution_note,
+             consumed_at = excluded.consumed_at`,
+        )
+        .run({
+          token: record.token,
+          action_type: record.actionType,
+          summary: record.summary,
+          payload_json: JSON.stringify(record.payload ?? {}),
+          options_json: JSON.stringify(record.options ?? []),
+          status: record.status,
+          bound_channel: record.boundChannel ?? null,
+          bound_sender_id: record.boundSenderId ?? null,
+          created_at: record.createdAt,
+          expires_at: record.expiresAt,
+          resolved_at: record.resolvedAt ?? null,
+          resolved_by_channel: record.resolvedByChannel ?? null,
+          resolved_by_sender_id: record.resolvedBySenderId ?? null,
+          selected_option_key: record.selectedOptionKey ?? null,
+          resolution_note: record.resolutionNote ?? null,
+          consumed_at: record.consumedAt ?? null,
+        });
+    },
+
+    deleteExpired(beforeIso: string): void {
+      if (!store.isOpen || store.isReadonly) {
+        return;
+      }
+      store.db
+        .prepare(
+          `DELETE FROM approval_tickets
+           WHERE status IN ('expired', 'rejected', 'consumed')
+             AND expires_at <= ?`,
+        )
+        .run(beforeIso);
+    },
+  };
 }
 
 export { SqliteStore as LocalDatabase };

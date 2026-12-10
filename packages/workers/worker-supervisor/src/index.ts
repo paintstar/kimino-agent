@@ -72,5 +72,9 @@ export {
 
 export {
   WorkerSupervisorService,
+  isAsyncCapableWorkerBridge,
+  type AsyncCapableWorkerBridgeService,
+  type WorkerPlanDecisionInput,
+  type WorkerSupervisorAsyncMethods,
   type WorkerSupervisorOptions,
 } from './supervisor-service.js';
