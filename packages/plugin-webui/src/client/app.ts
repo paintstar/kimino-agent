@@ -1,6 +1,7 @@
 import {
   apiFetch,
   escapeHtml,
+  sanitizeSafeExternalHref,
   type ApiApprovalTicket,
   type ApiChannelSummary,
   type ApiOverviewResponse,
@@ -80,6 +81,10 @@ class KiminoConsoleApp {
     ]);
 
     this.connectSseStream();
+    window.addEventListener('pagehide', () => {
+      this.stopWeixinPollTimer();
+      this.eventSource?.close();
+    });
   }
 
   private showToast(message: string, kind: 'ok' | 'err' | 'info' = 'info'): void {
@@ -481,8 +486,8 @@ class KiminoConsoleApp {
         },
         {
           label: '周期订阅月均燃烧率',
-          value: `${data.stats.billing.monthlyTotal.toFixed(2)} ${escapeHtml(data.stats.billing.baseCurrency)}`,
-          hint: `年化 ${data.stats.billing.yearlyTotal.toFixed(2)} ${escapeHtml(data.stats.billing.baseCurrency)} (${data.stats.billing.activeCount} 项活跃)`,
+          value: `${data.stats.billing.monthlyTotal.toFixed(2)} ${data.stats.billing.baseCurrency}`,
+          hint: `年化 ${data.stats.billing.yearlyTotal.toFixed(2)} ${data.stats.billing.baseCurrency} (${data.stats.billing.activeCount} 项活跃)`,
         },
       ]
         .map(
@@ -776,8 +781,8 @@ class KiminoConsoleApp {
     document.querySelectorAll<HTMLElement>('[data-secret-key]').forEach((row) => {
       const key = row.dataset.secretKey;
       if (!key) return;
-      const input = row.querySelector<HTMLInputElement>(`[data-secret-input="${key}"]`);
-      const clearBox = row.querySelector<HTMLInputElement>(`[data-secret-clear="${key}"]`);
+      const input = row.querySelector<HTMLInputElement>('[data-secret-input]');
+      const clearBox = row.querySelector<HTMLInputElement>('[data-secret-clear]');
 
       if (clearBox?.checked) {
         mutations.push({ key, clear: true });
@@ -871,11 +876,11 @@ class KiminoConsoleApp {
               <div class="form-row">
                 <label class="field">
                   <span>Temperature</span>
-                  <input type="number" step="0.1" min="0" max="2" data-slot-field="${id}.temperature" value="${cfg.temperature}" />
+                  <input type="number" step="0.1" min="0" max="2" data-slot-field="${id}.temperature" value="${escapeHtml(String(cfg.temperature))}" />
                 </label>
                 <label class="field">
                   <span>Max Tokens</span>
-                  <input type="number" step="256" min="64" data-slot-field="${id}.maxTokens" value="${cfg.maxTokens}" />
+                  <input type="number" step="256" min="64" data-slot-field="${id}.maxTokens" value="${escapeHtml(String(cfg.maxTokens))}" />
                 </label>
               </div>
             </div>`;
@@ -1109,8 +1114,12 @@ class KiminoConsoleApp {
       ? `<span class="badge neutral">${escapeHtml(m.pixelBadge.symbol)} ${escapeHtml(m.pixelBadge.labelZh)}</span>`
       : '';
 
-    const stickerHtml = m.stickerUrl
-      ? `<img class="sticker-bubble-img" src="${escapeHtml(m.stickerUrl)}" alt="${escapeHtml(m.emotionSticker ?? 'sticker')}" />`
+    const safeStickerSrc =
+      m.stickerUrl && m.stickerUrl.startsWith('/api/soul/assets/sticker/')
+        ? m.stickerUrl
+        : undefined;
+    const stickerHtml = safeStickerSrc
+      ? `<img class="sticker-bubble-img" src="${escapeHtml(safeStickerSrc)}" alt="${escapeHtml(m.emotionSticker ?? 'sticker')}" />`
       : m.emotionSticker
         ? `<div class="mt-sm"><span class="badge neutral">表情贴纸: ${escapeHtml(m.emotionSticker)}</span></div>`
         : '';
@@ -1364,8 +1373,25 @@ class KiminoConsoleApp {
       stageEl.textContent = '二维码 SVG 解析异常';
       return;
     }
-    // Strip any unsafe elements/handlers defensively
-    root.querySelectorAll('script, foreignObject').forEach((el) => el.remove());
+    // Whitelist pure geometric SVG tags and strip any event handlers or external references
+    const allowedSvgTags = new Set(['svg', 'rect', 'path', 'g', 'title']);
+    const allElements = [root, ...Array.from(root.querySelectorAll('*'))];
+    for (const el of allElements) {
+      if (!allowedSvgTags.has(el.tagName.toLowerCase())) {
+        el.remove();
+        continue;
+      }
+      for (const attr of Array.from(el.attributes)) {
+        const attrName = attr.name.toLowerCase();
+        if (
+          attrName.startsWith('on') ||
+          attrName === 'href' ||
+          attrName === 'xlink:href'
+        ) {
+          el.removeAttribute(attr.name);
+        }
+      }
+    }
     stageEl.appendChild(document.importNode(root, true));
   }
 
@@ -1771,8 +1797,15 @@ class KiminoConsoleApp {
       const title = titleEl?.value.trim() ?? '';
       if (!title) return;
 
-      const dueVal = dueEl?.value ? new Date(dueEl.value).toISOString() : undefined;
       try {
+        let dueVal: string | undefined;
+        if (dueEl?.value) {
+          const parsedDue = new Date(dueEl.value);
+          if (Number.isNaN(parsedDue.getTime())) {
+            throw new Error('请输入合法的截止日期与时间');
+          }
+          dueVal = parsedDue.toISOString();
+        }
         await apiFetch('/api/todos', {
           method: 'POST',
           body: {
@@ -2115,8 +2148,9 @@ class KiminoConsoleApp {
           res.acgEvents.length === 0
             ? `<div class="card-sub">暂无已捕获的 ACG 前瞻兑换码或抢票动态。</div>`
             : res.acgEvents
-                .map(
-                  (e) => `
+                .map((e) => {
+                  const safeDeepLink = sanitizeSafeExternalHref(e.deeplinkUrl);
+                  return `
                   <div class="list-item-card">
                     <div class="item-top-row">
                       <strong>[${escapeHtml(e.game)}] ${escapeHtml(e.title)}</strong>
@@ -2128,12 +2162,12 @@ class KiminoConsoleApp {
                         : ''
                     }
                     ${
-                      e.deeplinkUrl
-                        ? `<div class="mt-sm"><a href="${escapeHtml(e.deeplinkUrl)}" style="color:var(--accent);font-size:0.8rem;">🔗 唤起官方客户端动态详情</a></div>`
+                      safeDeepLink
+                        ? `<div class="mt-sm"><a href="${escapeHtml(safeDeepLink)}" rel="noopener noreferrer" target="_blank" style="color:var(--accent);font-size:0.8rem;">🔗 唤起官方客户端动态详情</a></div>`
                         : ''
                     }
-                  </div>`,
-                )
+                  </div>`;
+                })
                 .join('');
       }
 

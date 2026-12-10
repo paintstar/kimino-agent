@@ -204,3 +204,27 @@ export function escapeHtml(raw: string): string {
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
 }
+
+/**
+ * Validates untrusted external / ACG DeepLink URLs before rendering into `<a href="...">`,
+ * strictly blocking `javascript:`, `data:`, `vbscript:`, `file:`, and control characters.
+ */
+export function sanitizeSafeExternalHref(rawUrl: string | undefined | null): string | null {
+  if (typeof rawUrl !== 'string') {
+    return null;
+  }
+  const trimmed = rawUrl.trim();
+  if (!trimmed || /[\x00-\x20\x7f]/.test(trimmed)) {
+    return null;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    const proto = parsed.protocol.toLowerCase();
+    if (proto === 'https:' || proto === 'http:' || proto === 'bilibili:') {
+      return trimmed;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}

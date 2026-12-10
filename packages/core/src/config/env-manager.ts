@@ -59,6 +59,20 @@ export function maskSecretValue(val: string): string {
 }
 
 /**
+ * Masks embedded HTTP/SOCKS URL userinfo passwords (`scheme://user:password@host`)
+ * while leaving normal URLs without passwords untouched.
+ */
+export function redactUrlCredentials(val: string): string {
+  if (!val || !val.includes('@') || !val.includes('://')) {
+    return val;
+  }
+  return val.replace(
+    /^([a-z][a-z0-9+.-]*:\/\/[^/?#@:]+:)([^/?#@]+)(@)/i,
+    `$1${SECRET_MASK}$3`,
+  );
+}
+
+/**
  * Classifies whether an environment variable key holds sensitive credentials (`isSecret: true`)
  * versus non-secret endpoint/account identifiers (`*_BASE_URL`, `*_ADDRESS`, `*_USER`, `*_APP_ID`, etc.).
  * Fails closed (`true`) for unrecognized custom keys.
@@ -163,7 +177,7 @@ export function inspectEnvSecrets(
       ? ''
       : isSecret
         ? maskSecretValue(effectiveValue)
-        : effectiveValue;
+        : redactUrlCredentials(effectiveValue);
 
     return {
       key,

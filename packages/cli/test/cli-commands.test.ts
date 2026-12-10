@@ -680,6 +680,35 @@ describe('kimino CLI commands, real host doctor diagnostics, and space-safe laun
       }),
     ).rejects.toThrow(/Refusing to open non-HTTP/);
 
+    // Verify Windows cmd.exe `&` query-parameter escaping and shell-injection rejection
+    const winQueryCalls: Array<{ file: string; args: readonly string[] }> = [];
+    await openUrlInDefaultBrowser('http://127.0.0.1:3210/?tab=models&slot=chat', {
+      platform: 'win32',
+      execFileFn: async (file, args) => {
+        winQueryCalls.push({ file, args });
+      },
+    });
+    expect(winQueryCalls).toEqual([
+      {
+        file: 'cmd',
+        args: ['/c', 'start', '', 'http://127.0.0.1:3210/?tab=models^&slot=chat'],
+      },
+    ]);
+
+    for (const unsafeUrl of [
+      'http://127.0.0.1:3210/"&calc.exe',
+      'http://127.0.0.1:3210/|calc.exe',
+      'http://127.0.0.1:3210/?x=%COMSPEC%',
+      'http://user:pass@127.0.0.1:3210/',
+    ]) {
+      await expect(
+        openUrlInDefaultBrowser(unsafeUrl, {
+          platform: 'win32',
+          execFileFn: mockBrowserExec,
+        }),
+      ).rejects.toThrow(/Refusing to open/);
+    }
+
     // 2. Validate invalid `--port` rejection
     const badPortRes = await execCliCapture(['web', '-p', '70000'], {
       homeDir: sandboxDir,

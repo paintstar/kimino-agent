@@ -4,8 +4,10 @@ import path from 'node:path';
 import {
   SECRET_MASK,
   maskSecretValue,
+  redactUrlCredentials,
   type KiminoConfig,
 } from '@kimino/core';
+import { parse as parseYaml } from 'yaml';
 
 export const CSRF_HEADER_NAME = 'x-kimino-csrf' as const;
 export const CSRF_HEADER_EXPECTED = '1' as const;
@@ -124,26 +126,26 @@ export function validateWriteCsrfAndOrigin(
   configuredHost: string,
 ): { ok: true } | { ok: false; error: string } {
   const csrfHeader = req.headers[CSRF_HEADER_NAME];
-  const csrfVal = Array.isArray(csrfHeader) ? csrfHeader[0] : csrfHeader;
-  if (csrfVal !== CSRF_HEADER_EXPECTED) {
+  if (Array.isArray(csrfHeader) || csrfHeader !== CSRF_HEADER_EXPECTED) {
     return {
       ok: false,
       error: 'Forbidden: missing or invalid X-Kimino-Csrf header',
     };
   }
 
+  const allowed = buildAllowedHostSet(configuredHost);
+
   const rawOrigin = req.headers.origin;
   if (rawOrigin !== undefined) {
-    const originVal = Array.isArray(rawOrigin) ? rawOrigin[0] : rawOrigin;
-    if (!originVal || originVal === 'null') {
+    if (Array.isArray(rawOrigin) || !rawOrigin || rawOrigin === 'null') {
       return {
         ok: false,
-        error: 'Forbidden: null or empty Origin header is not permitted',
+        error: 'Forbidden: null, duplicate, or empty Origin header is not permitted',
       };
     }
     let parsedUrl: URL;
     try {
-      parsedUrl = new URL(originVal);
+      parsedUrl = new URL(rawOrigin);
     } catch {
       return {
         ok: false,
@@ -156,12 +158,43 @@ export function validateWriteCsrfAndOrigin(
         error: 'Forbidden: unsupported Origin protocol',
       };
     }
-    const allowed = buildAllowedHostSet(configuredHost);
     const originHost = normalizeHostName(parsedUrl.hostname);
     if (!allowed.has(originHost)) {
       return {
         ok: false,
         error: `Forbidden: cross-origin request from "${parsedUrl.origin}" denied`,
+      };
+    }
+  }
+
+  const rawReferer = req.headers.referer;
+  if (rawReferer !== undefined) {
+    if (Array.isArray(rawReferer) || !rawReferer) {
+      return {
+        ok: false,
+        error: 'Forbidden: duplicate or empty Referer header is not permitted',
+      };
+    }
+    let parsedRef: URL;
+    try {
+      parsedRef = new URL(rawReferer);
+    } catch {
+      return {
+        ok: false,
+        error: 'Forbidden: malformed Referer header',
+      };
+    }
+    if (parsedRef.protocol !== 'http:' && parsedRef.protocol !== 'https:') {
+      return {
+        ok: false,
+        error: 'Forbidden: unsupported Referer protocol',
+      };
+    }
+    const refererHost = normalizeHostName(parsedRef.hostname);
+    if (!allowed.has(refererHost)) {
+      return {
+        ok: false,
+        error: `Forbidden: cross-origin Referer "${parsedRef.origin}" denied`,
       };
     }
   }
@@ -187,7 +220,7 @@ export function isPathStrictlyInsideDir(
     if (!allowEqualBase) {
       return false;
     }
-  } else if (rel.startsWith('..') || path.isAbsolute(rel)) {
+  } else if (rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
     return false;
   }
 
@@ -200,7 +233,11 @@ export function isPathStrictlyInsideDir(
       if (realRel === '') {
         return allowEqualBase;
       }
-      if (realRel.startsWith('..') || path.isAbsolute(realRel)) {
+      if (
+        realRel === '..' ||
+        realRel.startsWith(`..${path.sep}`) ||
+        path.isAbsolute(realRel)
+      ) {
         return false;
       }
     }
@@ -218,11 +255,35 @@ export function isPathStrictlyInsideDir(
 export function sanitizeConfigForClient(config: KiminoConfig): KiminoConfig {
   const cloned = structuredClone(config);
 
+  for (const slot of ['chat', 'fast', 'dream'] as const) {
+    if (cloned.llm.slots[slot].baseUrl) {
+      cloned.llm.slots[slot].baseUrl = redactUrlCredentials(cloned.llm.slots[slot].baseUrl);
+    }
+  }
+  if (cloned.embedding.cloudFallback.baseUrl) {
+    cloned.embedding.cloudFallback.baseUrl = redactUrlCredentials(
+      cloned.embedding.cloudFallback.baseUrl,
+    );
+  }
+  if (cloned.speech.cloudFallback.baseUrl) {
+    cloned.speech.cloudFallback.baseUrl = redactUrlCredentials(
+      cloned.speech.cloudFallback.baseUrl,
+    );
+  }
+  if (cloned.acgRadar.rsshubBaseUrl) {
+    cloned.acgRadar.rsshubBaseUrl = redactUrlCredentials(cloned.acgRadar.rsshubBaseUrl);
+  }
+
   if (cloned.channels.feishu.appSecret) {
     cloned.channels.feishu.appSecret = maskSecretValue(cloned.channels.feishu.appSecret);
   }
   if (cloned.channels.telegram.botToken) {
     cloned.channels.telegram.botToken = maskSecretValue(cloned.channels.telegram.botToken);
+  }
+  if (cloned.channels.telegram.proxyUrl) {
+    cloned.channels.telegram.proxyUrl = redactUrlCredentials(
+      cloned.channels.telegram.proxyUrl,
+    );
   }
   if (cloned.channels.qqOfficial.clientSecret) {
     cloned.channels.qqOfficial.clientSecret = maskSecretValue(
@@ -248,15 +309,25 @@ export function sanitizeConfigForClient(config: KiminoConfig): KiminoConfig {
 
   cloned.calendar.providers = cloned.calendar.providers.map((prov) => ({
     ...prov,
+    serverUrl: prov.serverUrl ? redactUrlCredentials(prov.serverUrl) : '',
     password: prov.password ? maskSecretValue(prov.password) : '',
   }));
 
   return cloned;
 }
 
+const CONFIG_SECRET_FIELD_NAMES = new Set([
+  'appSecret',
+  'botToken',
+  'clientSecret',
+  'password',
+]);
+
 /**
- * Recursively drops string properties containing `SECRET_MASK` (`••••••••`) from a config patch
- * so masked previews from the UI never overwrite `${ENV_VAR}` placeholders in `config.yaml`.
+ * Recursively drops string properties containing `SECRET_MASK` (`••••••••`) — and drops
+ * empty/blank strings on secret credential fields (`appSecret`, `botToken`, `clientSecret`,
+ * `password`) — from a config patch so masked previews or untouched blank password inputs
+ * from the UI never overwrite `${ENV_VAR}` placeholders or existing secrets in `config.yaml`.
  */
 export function stripMaskedPlaceholdersFromPatch(
   patch: Record<string, unknown>,
@@ -265,6 +336,9 @@ export function stripMaskedPlaceholdersFromPatch(
   for (const [key, value] of Object.entries(patch)) {
     if (typeof value === 'string') {
       if (value.includes(SECRET_MASK)) {
+        continue;
+      }
+      if (CONFIG_SECRET_FIELD_NAMES.has(key) && value.trim().length === 0) {
         continue;
       }
       out[key] = value;
@@ -283,5 +357,143 @@ export function stripMaskedPlaceholdersFromPatch(
       out[key] = value;
     }
   }
+  return out;
+}
+
+function isUnchangedSecretPatchValue(val: unknown): boolean {
+  return (
+    val === undefined ||
+    (typeof val === 'string' && (val.trim().length === 0 || val.includes(SECRET_MASK)))
+  );
+}
+
+/**
+ * When `mail.accounts` or `calendar.providers` arrays are patched via `PATCH /api/config`,
+ * `yaml` replaces sequence nodes as a whole. This helper restores existing raw YAML
+ * `password` values (such as `"${MAIL_PRIMARY_PASSWORD:-}"` or configured credentials)
+ * whenever the incoming patch omitted `password` or passed `""` / `"••••••••"`.
+ */
+export function preserveExistingYamlArraySecrets(
+  existingRawYaml: string,
+  patch: Record<string, unknown>,
+): Record<string, unknown> {
+  if (!existingRawYaml.trim()) {
+    return patch;
+  }
+
+  let rawDoc: Record<string, unknown>;
+  try {
+    const parsed = parseYaml(existingRawYaml);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return patch;
+    }
+    rawDoc = parsed as Record<string, unknown>;
+  } catch {
+    return patch;
+  }
+
+  const out: Record<string, unknown> = { ...patch };
+
+  // 1. Preserve `mail.accounts[*].imap.password` & `smtp.password`
+  if (out.mail && typeof out.mail === 'object' && !Array.isArray(out.mail)) {
+    const mailPatch = { ...(out.mail as Record<string, unknown>) };
+    const rawMail =
+      rawDoc.mail && typeof rawDoc.mail === 'object' && !Array.isArray(rawDoc.mail)
+        ? (rawDoc.mail as Record<string, unknown>)
+        : undefined;
+    const rawAccounts = Array.isArray(rawMail?.accounts)
+      ? (rawMail!.accounts as Array<Record<string, unknown>>)
+      : [];
+
+    if (Array.isArray(mailPatch.accounts) && rawAccounts.length > 0) {
+      mailPatch.accounts = mailPatch.accounts.map((accItem, idx) => {
+        if (!accItem || typeof accItem !== 'object' || Array.isArray(accItem)) {
+          return accItem;
+        }
+        const acc = { ...(accItem as Record<string, unknown>) };
+        const existingAcc =
+          (typeof acc.id === 'string'
+            ? rawAccounts.find((r) => r && typeof r === 'object' && r.id === acc.id)
+            : undefined) ?? rawAccounts[idx];
+        if (!existingAcc || typeof existingAcc !== 'object') {
+          return acc;
+        }
+
+        if (acc.imap && typeof acc.imap === 'object' && !Array.isArray(acc.imap)) {
+          const imapPatch = { ...(acc.imap as Record<string, unknown>) };
+          const existingImap =
+            existingAcc.imap && typeof existingAcc.imap === 'object'
+              ? (existingAcc.imap as Record<string, unknown>)
+              : undefined;
+          if (
+            isUnchangedSecretPatchValue(imapPatch.password) &&
+            typeof existingImap?.password === 'string' &&
+            existingImap.password.length > 0
+          ) {
+            imapPatch.password = existingImap.password;
+          }
+          acc.imap = imapPatch;
+        }
+
+        if (acc.smtp && typeof acc.smtp === 'object' && !Array.isArray(acc.smtp)) {
+          const smtpPatch = { ...(acc.smtp as Record<string, unknown>) };
+          const existingSmtp =
+            existingAcc.smtp && typeof existingAcc.smtp === 'object'
+              ? (existingAcc.smtp as Record<string, unknown>)
+              : undefined;
+          if (
+            isUnchangedSecretPatchValue(smtpPatch.password) &&
+            typeof existingSmtp?.password === 'string' &&
+            existingSmtp.password.length > 0
+          ) {
+            smtpPatch.password = existingSmtp.password;
+          }
+          acc.smtp = smtpPatch;
+        }
+
+        return acc;
+      });
+      out.mail = mailPatch;
+    }
+  }
+
+  // 2. Preserve `calendar.providers[*].password`
+  if (out.calendar && typeof out.calendar === 'object' && !Array.isArray(out.calendar)) {
+    const calPatch = { ...(out.calendar as Record<string, unknown>) };
+    const rawCal =
+      rawDoc.calendar &&
+      typeof rawDoc.calendar === 'object' &&
+      !Array.isArray(rawDoc.calendar)
+        ? (rawDoc.calendar as Record<string, unknown>)
+        : undefined;
+    const rawProviders = Array.isArray(rawCal?.providers)
+      ? (rawCal!.providers as Array<Record<string, unknown>>)
+      : [];
+
+    if (Array.isArray(calPatch.providers) && rawProviders.length > 0) {
+      calPatch.providers = calPatch.providers.map((provItem, idx) => {
+        if (!provItem || typeof provItem !== 'object' || Array.isArray(provItem)) {
+          return provItem;
+        }
+        const prov = { ...(provItem as Record<string, unknown>) };
+        const existingProv =
+          (typeof prov.id === 'string'
+            ? rawProviders.find((r) => r && typeof r === 'object' && r.id === prov.id)
+            : undefined) ?? rawProviders[idx];
+        if (
+          existingProv &&
+          typeof existingProv === 'object' &&
+          isUnchangedSecretPatchValue(prov.password) &&
+          typeof existingProv.password === 'string' &&
+          existingProv.password.length > 0
+        ) {
+          prov.password = existingProv.password;
+        }
+        return prov;
+      });
+      out.calendar = calPatch;
+    }
+  }
+
   return out;
 }

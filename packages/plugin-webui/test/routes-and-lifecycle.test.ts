@@ -745,6 +745,34 @@ describe('@kimino/plugin-webui Full-Stack Business Routes, Neutrality & Active S
     expect(((await mergeRes.json()) as { task: WorkerTaskSnapshot }).task.state).toBe(
       'completed',
     );
+
+    // 9. Worker `keep` & `discard` must also close pending `worker_merge` tickets so zero orphaned tickets remain
+    const delegateKeep = ((await (
+      await fetch(`${baseUrl}/api/workers/delegate`, {
+        method: 'POST',
+        headers: csrfHeaders,
+        body: JSON.stringify({
+          projectId: 'core-repo',
+          driver: 'codex',
+          title: 'Keep branch task',
+          instruction: 'Test keep cleanup.',
+        }),
+      })
+    ).json()) as { task: WorkerTaskSnapshot }).task;
+    expect(delegateKeep.pendingApprovalToken).toBeTruthy();
+
+    const keepRes = await fetch(`${baseUrl}/api/workers/tasks/${delegateKeep.id}/keep`, {
+      method: 'POST',
+      headers: csrfHeaders,
+      body: '{}',
+    });
+    expect(keepRes.status).toBe(200);
+    const pendingAfterKeep = ((await (await fetch(`${baseUrl}/api/approvals`)).json()) as {
+      pending: Array<{ token: string }>;
+    }).pending;
+    expect(pendingAfterKeep.some((t) => t.token === delegateKeep.pendingApprovalToken)).toBe(
+      false,
+    );
   });
 
   it('closes instantaneously (<500ms) on plugin unload while multiple SSE streams & Keep-Alive sockets are open with zero leaked handles', async () => {

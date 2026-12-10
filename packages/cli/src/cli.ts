@@ -101,6 +101,28 @@ export async function openUrlInDefaultBrowser(
   if (!/^https?:\/\//i.test(trimmed)) {
     throw new Error(`Refusing to open non-HTTP(S) URL: "${trimmed}"`);
   }
+  if (
+    /[\x00-\x20\x7f"'`|<>!;]/.test(trimmed) ||
+    /%[A-Za-z_][A-Za-z0-9_]*%/.test(trimmed)
+  ) {
+    throw new Error(
+      `Refusing to open unsafe URL containing shell or control metacharacters: "${trimmed}"`,
+    );
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`Refusing to open malformed URL: "${trimmed}"`);
+  }
+  if (
+    (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
+    parsed.username !== '' ||
+    parsed.password !== ''
+  ) {
+    throw new Error(`Refusing to open non-HTTP(S) or credentialed URL: "${trimmed}"`);
+  }
 
   const platform = options.platform ?? process.platform;
   const runner = options.execFileFn ?? defaultBrowserExecFileRunner;
@@ -110,7 +132,10 @@ export async function openUrlInDefaultBrowser(
     return;
   }
   if (platform === 'win32') {
-    await runner('cmd', ['/c', 'start', '', trimmed], { windowsHide: true });
+    // Escape cmd.exe command-chaining & grouping metacharacters (`&`, `^`, `(`, `)`)
+    // so URLs with query parameters (`?a=1&b=2`) never trigger secondary command execution.
+    const winSafeUrl = trimmed.replace(/[\^&()]/g, '^$&');
+    await runner('cmd', ['/c', 'start', '', winSafeUrl], { windowsHide: true });
     return;
   }
   await runner('xdg-open', [trimmed]);

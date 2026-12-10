@@ -19,6 +19,7 @@ import {
   WORKER_SUPERVISION_POLICIES,
   WORKER_TASK_STATES,
   expandHomePath,
+  redactUrlCredentials,
   type AcgGameId,
   type ApprovalDecision,
   type BillingCycle,
@@ -49,6 +50,7 @@ import {
 import {
   isPathStrictlyInsideDir,
   isWriteMethod,
+  preserveExistingYamlArraySecrets,
   sanitizeConfigForClient,
   stripMaskedPlaceholdersFromPatch,
   validateHostHeader,
@@ -96,7 +98,22 @@ const STATIC_MIME_TYPES: Readonly<Record<string, string>> = {
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
   '.ico': 'image/x-icon',
+  '.avif': 'image/avif',
 };
+
+const ALLOWED_SOUL_IMAGE_EXTENSIONS = new Set([
+  '.webp',
+  '.png',
+  '.gif',
+  '.jpg',
+  '.jpeg',
+  '.svg',
+  '.ico',
+  '.avif',
+]);
+
+const SANDBOXED_ASSET_CSP =
+  "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox";
 
 const CHANNEL_YAML_KEYS = {
   feishu: 'feishu',
@@ -658,7 +675,15 @@ export class WebUiService extends Service {
     const relativeTarget =
       decodedPath === '/' || decodedPath === '' ? 'index.html' : decodedPath.replace(/^\/+/, '');
 
-    if (relativeTarget.includes('\0') || relativeTarget.startsWith('..')) {
+    if (
+      relativeTarget.includes('\0') ||
+      relativeTarget.includes('\\') ||
+      relativeTarget.includes(':') ||
+      relativeTarget.startsWith('..') ||
+      relativeTarget.split('/').includes('..') ||
+      path.isAbsolute(relativeTarget) ||
+      path.win32.isAbsolute(relativeTarget)
+    ) {
       throw new HttpStatusError(403, 'Forbidden static asset path');
     }
 
@@ -678,6 +703,8 @@ export class WebUiService extends Service {
               'Content-Security-Policy',
               "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'",
             );
+          } else if (ext === '.svg') {
+            res.setHeader('Content-Security-Policy', SANDBOXED_ASSET_CSP);
           }
           res.statusCode = 200;
           if (headOnly) {
@@ -1218,7 +1245,20 @@ export class WebUiService extends Service {
         unansweredCasualCount: runtimeState.unansweredCasualCount,
       },
       llmKeyStatus: llmReady,
-      llmSlots: cfg.llm.slots,
+      llmSlots: {
+        chat: {
+          ...cfg.llm.slots.chat,
+          baseUrl: redactUrlCredentials(cfg.llm.slots.chat.baseUrl),
+        },
+        fast: {
+          ...cfg.llm.slots.fast,
+          baseUrl: redactUrlCredentials(cfg.llm.slots.fast.baseUrl),
+        },
+        dream: {
+          ...cfg.llm.slots.dream,
+          baseUrl: redactUrlCredentials(cfg.llm.slots.dream.baseUrl),
+        },
+      },
       health: healthSvc ? healthSvc.listHealth() : [],
       channels: channelsOverview,
       activeWorkers,
@@ -1261,11 +1301,23 @@ export class WebUiService extends Service {
     const typedEmotion = emotion as SoulEmotionTag;
     const cfg = this.getConfig();
     const portraitDir = path.resolve(expandHomePath(cfg.soul.assets.portraitDir));
-    const configuredFileName = cfg.soul.assets.stickers[typedEmotion];
-    if (configuredFileName && !path.isAbsolute(configuredFileName)) {
-      const checkPath = path.resolve(portraitDir, configuredFileName);
+    const configuredFileName = cfg.soul.assets.stickers[typedEmotion]?.trim();
+    if (configuredFileName) {
+      if (
+        configuredFileName.includes('\0') ||
+        (process.platform !== 'win32' && path.win32.isAbsolute(configuredFileName))
+      ) {
+        throw new HttpStatusError(403, 'Forbidden: sticker path escapes portraitDir');
+      }
+      const normalizedRel = path.isAbsolute(configuredFileName)
+        ? configuredFileName
+        : configuredFileName.replace(/\\/g, '/');
+      const checkPath = path.resolve(portraitDir, normalizedRel);
       if (!isPathStrictlyInsideDir(checkPath, portraitDir)) {
         throw new HttpStatusError(403, 'Forbidden: sticker path escapes portraitDir');
+      }
+      if (!ALLOWED_SOUL_IMAGE_EXTENSIONS.has(path.extname(checkPath).toLowerCase())) {
+        throw new HttpStatusError(403, 'Forbidden: unsupported sticker image extension');
       }
     }
 
@@ -1274,7 +1326,10 @@ export class WebUiService extends Service {
       ? soulSvc.resolveStickerPath(typedEmotion)
       : (() => {
           if (!configuredFileName) return undefined;
-          const candidate = path.resolve(portraitDir, configuredFileName);
+          const normalizedRel = path.isAbsolute(configuredFileName)
+            ? configuredFileName
+            : configuredFileName.replace(/\\/g, '/');
+          const candidate = path.resolve(portraitDir, normalizedRel);
           if (!isPathStrictlyInsideDir(candidate, portraitDir)) {
             throw new HttpStatusError(403, 'Forbidden: sticker path escapes portraitDir');
           }
@@ -1287,8 +1342,16 @@ export class WebUiService extends Service {
       throw new HttpStatusError(404, `Sticker image not found for "${typedEmotion}"`);
     }
 
+    if (!isPathStrictlyInsideDir(stickerPath, portraitDir)) {
+      throw new HttpStatusError(403, 'Forbidden: sticker path escapes portraitDir');
+    }
+    if (!ALLOWED_SOUL_IMAGE_EXTENSIONS.has(path.extname(stickerPath).toLowerCase())) {
+      throw new HttpStatusError(403, 'Forbidden: unsupported sticker image extension');
+    }
+
     const bytes = await fs.promises.readFile(stickerPath);
     res.setHeader('Content-Type', inferImageMimeType(stickerPath));
+    res.setHeader('Content-Security-Policy', SANDBOXED_ASSET_CSP);
     res.setHeader('Cache-Control', 'public, max-age=300');
     res.statusCode = 200;
     res.end(bytes);
@@ -1330,15 +1393,28 @@ export class WebUiService extends Service {
           ? meta.spritesheet.trim()
           : 'spritesheet.webp';
 
-    if (!declaredSpritesheet || declaredSpritesheet.includes('\0')) {
+    if (
+      !declaredSpritesheet ||
+      declaredSpritesheet.includes('\0') ||
+      (process.platform !== 'win32' && path.win32.isAbsolute(declaredSpritesheet))
+    ) {
       throw new HttpStatusError(403, 'Forbidden: invalid spritesheetPath in pet.json');
     }
 
-    const resolvedSpritesheet = path.resolve(pixelAvatarDir, declaredSpritesheet);
+    const normalizedSpriteRef = path.isAbsolute(declaredSpritesheet)
+      ? declaredSpritesheet
+      : declaredSpritesheet.replace(/\\/g, '/');
+    const resolvedSpritesheet = path.resolve(pixelAvatarDir, normalizedSpriteRef);
     if (!isPathStrictlyInsideDir(resolvedSpritesheet, pixelAvatarDir)) {
       throw new HttpStatusError(
         403,
         'Forbidden: spritesheetPath in pet.json escapes pixelAvatarDir',
+      );
+    }
+    if (!ALLOWED_SOUL_IMAGE_EXTENSIONS.has(path.extname(resolvedSpritesheet).toLowerCase())) {
+      throw new HttpStatusError(
+        403,
+        'Forbidden: unsupported pixel avatar spritesheet extension',
       );
     }
 
@@ -1391,9 +1467,64 @@ export class WebUiService extends Service {
     }
     const bytes = await fs.promises.readFile(validated.spritesheetFile);
     res.setHeader('Content-Type', inferImageMimeType(validated.spritesheetFile));
+    res.setHeader('Content-Security-Policy', SANDBOXED_ASSET_CSP);
     res.setHeader('Cache-Control', 'public, max-age=300');
     res.statusCode = 200;
     res.end(bytes);
+  }
+
+  private assertNoRestrictedFilesystemOrBinaryPatch(patch: Record<string, unknown>): void {
+    const asRecord = (val: unknown): Record<string, unknown> | undefined =>
+      val && typeof val === 'object' && !Array.isArray(val)
+        ? (val as Record<string, unknown>)
+        : undefined;
+
+    const soul = asRecord(patch.soul);
+    if (soul && ('assets' in soul || 'writeLock' in soul)) {
+      throw new HttpStatusError(
+        403,
+        'soul.assets and soul.writeLock cannot be modified via WebUI HTTP API',
+      );
+    }
+
+    const embLocal = asRecord(asRecord(patch.embedding)?.local);
+    if (embLocal && 'modelDir' in embLocal) {
+      throw new HttpStatusError(
+        403,
+        'embedding.local.modelDir cannot be modified via WebUI HTTP API',
+      );
+    }
+
+    const speech = asRecord(patch.speech);
+    if (speech && ('ffmpegBin' in speech || 'local' in speech)) {
+      throw new HttpStatusError(
+        403,
+        'speech binary/model paths cannot be modified via WebUI HTTP API',
+      );
+    }
+
+    const wx = asRecord(asRecord(patch.channels)?.weixinOfficial);
+    if (wx && 'sessionFile' in wx) {
+      throw new HttpStatusError(
+        403,
+        'channels.weixinOfficial.sessionFile cannot be modified via WebUI HTTP API',
+      );
+    }
+
+    const workers = asRecord(patch.workers);
+    if (
+      workers &&
+      ('worktreeRoot' in workers ||
+        'scratchRoot' in workers ||
+        'projectsRegistryPath' in workers ||
+        'drivers' in workers ||
+        'projects' in workers)
+    ) {
+      throw new HttpStatusError(
+        403,
+        'workers filesystem roots and driver executables cannot be modified via WebUI HTTP API',
+      );
+    }
   }
 
   private async handlePatchConfig(rawPatch: Record<string, unknown>): Promise<KiminoConfig> {
@@ -1407,10 +1538,17 @@ export class WebUiService extends Service {
       filteredPatch[key] = value;
     }
 
-    const cleanedPatch = stripMaskedPlaceholdersFromPatch(filteredPatch);
-    if (Object.keys(cleanedPatch).length === 0) {
+    this.assertNoRestrictedFilesystemOrBinaryPatch(filteredPatch);
+
+    const strippedPatch = stripMaskedPlaceholdersFromPatch(filteredPatch);
+    if (Object.keys(strippedPatch).length === 0) {
       return cfgSvc.get();
     }
+
+    const configPath = cfgSvc.getConfigPath();
+    const existingRawYaml =
+      configPath && fs.existsSync(configPath) ? fs.readFileSync(configPath, 'utf8') : '';
+    const cleanedPatch = preserveExistingYamlArraySecrets(existingRawYaml, strippedPatch);
 
     try {
       const updated = cfgSvc.updateYamlPatch(cleanedPatch);
@@ -1845,11 +1983,46 @@ export class WebUiService extends Service {
     }
 
     if (action === 'keep') {
-      return workersSvc.keepWorktreeBranch(taskId);
+      const existingSnap = await workersSvc.getTask(taskId);
+      const pendingToken = existingSnap?.pendingApprovalToken;
+      const kept = await workersSvc.keepWorktreeBranch(taskId);
+      if (pendingToken) {
+        const approvalSvc = this.ctx.get(KIMINO_SERVICES.APPROVAL);
+        const existingTicket = approvalSvc?.getTicket(pendingToken);
+        if (existingTicket && existingTicket.status === 'pending') {
+          approvalSvc?.resolveByCallback({
+            token: pendingToken,
+            selectedOptionKey: 'keep_branch',
+            decision: 'approve',
+            channel: 'webui',
+            senderId: 'webui-local',
+          });
+          if (existingTicket.actionType === 'worker_merge') {
+            approvalSvc?.consumeApprovedTicket(pendingToken, 'worker_merge');
+          }
+        }
+      }
+      return kept;
     }
 
     if (action === 'discard') {
-      return workersSvc.discardWorktree(taskId);
+      const existingSnap = await workersSvc.getTask(taskId);
+      const pendingToken = existingSnap?.pendingApprovalToken;
+      const discarded = await workersSvc.discardWorktree(taskId);
+      if (pendingToken) {
+        const approvalSvc = this.ctx.get(KIMINO_SERVICES.APPROVAL);
+        const existingTicket = approvalSvc?.getTicket(pendingToken);
+        if (existingTicket && existingTicket.status === 'pending') {
+          approvalSvc?.resolveByCallback({
+            token: pendingToken,
+            selectedOptionKey: 'cancel',
+            decision: 'reject',
+            channel: 'webui',
+            senderId: 'webui-local',
+          });
+        }
+      }
+      return discarded;
     }
 
     throw new HttpStatusError(400, `Unknown worker action: ${action}`);
@@ -1982,7 +2155,14 @@ export class WebUiService extends Service {
         ? body.relativePath.trim().replace(/^\/+/, '')
         : `knowledge/notes/${datePrefix}-${slugifyNoteName(title)}.md`;
 
-    if (rawRel.includes('..') || path.isAbsolute(rawRel)) {
+    if (
+      rawRel.includes('..') ||
+      rawRel.includes('\\') ||
+      rawRel.includes(':') ||
+      rawRel.includes('\0') ||
+      path.isAbsolute(rawRel) ||
+      path.win32.isAbsolute(rawRel)
+    ) {
       throw new HttpStatusError(400, '非法笔记相对路径');
     }
 

@@ -48,6 +48,12 @@ export type BinaryProbeRunner = (
 ) => Promise<{ available: boolean; versionOutput?: string; error?: string }>;
 
 export const defaultBinaryProbeRunner: BinaryProbeRunner = (command, args) => {
+  if (!command.trim() || /[\x00\r\n&|<>^;`]/.test(command)) {
+    return Promise.resolve({
+      available: false,
+      error: 'Rejected unsafe binary command string',
+    });
+  }
   return new Promise((resolve) => {
     execFile(
       command,

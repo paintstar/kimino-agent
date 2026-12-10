@@ -14,7 +14,9 @@ import {
   type LLMSlot,
   type LLMStreamChunk,
 } from '@kimino/core';
+import SoulPlugin from '@kimino/soul';
 import WebUiPlugin, { KIMINO_WEBUI_SERVICE } from '../src/index.js';
+import { escapeHtml, sanitizeSafeExternalHref } from '../src/client/api.js';
 
 class MockLlmService extends Service implements LLMRouterService {
   shouldFail = false;
@@ -452,5 +454,237 @@ describe('@kimino/plugin-webui Security Defenses, Secrets Vault & Config Hot-Rel
     const slotFailJson = (await slotFailRes.json()) as { ok: boolean; error: string };
     expect(slotFailJson.ok).toBe(false);
     expect(slotFailJson.error).toContain('429');
+  });
+
+  it('prevents empty-string or masked password overwrites in PATCH /api/config (channels & mail/calendar arrays) and redacts URL userinfo credentials', async () => {
+    const ws = createWorkspace();
+    fs.writeFileSync(
+      ws.configPath,
+      [
+        '# Secret preservation & URL credential redaction test',
+        'llm:',
+        '  slots:',
+        '    chat:',
+        '      provider: "openai"',
+        '      model: "gpt-4.1"',
+        '      apiKeyEnv: "OPENAI_API_KEY"',
+        '      baseUrl: "http://gwuser:SUPER_SECRET_GW_PASS@127.0.0.1:8080/v1"',
+        'channels:',
+        '  feishu:',
+        '    enabled: true',
+        '    appId: "cli_a1b2c3"',
+        '    appSecret: "${FEISHU_APP_SECRET}"',
+        '  telegram:',
+        '    enabled: true',
+        '    botToken: "${TELEGRAM_BOT_TOKEN}"',
+        '    proxyUrl: "${TELEGRAM_PROXY_URL}"',
+        'mail:',
+        '  enabled: true',
+        '  accounts:',
+        '    - id: "primary"',
+        '      label: "Main"',
+        '      enabled: true',
+        '      email: "owner@example.com"',
+        '      imap:',
+        '        host: "imap.mail.me.com"',
+        '        port: 993',
+        '        secure: true',
+        '        user: "owner@example.com"',
+        '        password: "${MAIL_PRIMARY_PASSWORD}"',
+        'calendar:',
+        '  enabled: true',
+        '  providers:',
+        '    - id: "icloud"',
+        '      label: "iCloud"',
+        '      enabled: true',
+        '      serverUrl: "https://caldav.icloud.com"',
+        '      username: "owner@example.com"',
+        '      password: "${CALDAV_ICLOUD_APP_PASSWORD}"',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const isolatedEnv: NodeJS.ProcessEnv = {
+      FEISHU_APP_SECRET: 'feishu_real_secret_value_112233',
+      TELEGRAM_BOT_TOKEN: '998877:TELEGRAM_REAL_SECRET_4455',
+      TELEGRAM_PROXY_URL: 'http://proxyuser:PROXY_PLAIN_PASS_999@127.0.0.1:7890',
+      MAIL_PRIMARY_PASSWORD: 'imap_real_app_password_7788',
+      CALDAV_ICLOUD_APP_PASSWORD: 'caldav_real_app_password_3344',
+    };
+
+    const host = new KiminoHost({
+      configOptions: { configPath: ws.configPath, envPath: ws.envPath, env: isolatedEnv },
+    });
+    activeHosts.push(host);
+    await host.start();
+    await host.registerPlugin(WebUiPlugin, { port: 0, liveEnv: isolatedEnv });
+
+    const port = host.ctx.get(KIMINO_WEBUI_SERVICE)!.getPort();
+    const baseUrl = host.ctx.get(KIMINO_WEBUI_SERVICE)!.getBaseUrl();
+
+    // 1. Cross-origin Referer header (even without Origin) is rejected on write
+    const badReferer = await sendRawHttpRequest({
+      port,
+      method: 'PATCH',
+      path: '/api/config',
+      headers: {
+        Host: `127.0.0.1:${port}`,
+        'X-Kimino-Csrf': '1',
+        Referer: 'https://evil.attacker.example/csrf.html',
+      },
+      body: { soul: { displayName: 'Blocked' } },
+    });
+    expect(badReferer.statusCode).toBe(403);
+
+    // 2. Verify zero URL userinfo password leak across /api/overview, /api/secrets, /api/config
+    for (const endpoint of ['/api/overview', '/api/secrets', '/api/config']) {
+      const resText = await (await fetch(`${baseUrl}${endpoint}`)).text();
+      expect(resText).not.toContain('SUPER_SECRET_GW_PASS');
+      expect(resText).not.toContain('PROXY_PLAIN_PASS_999');
+      expect(resText).not.toContain('feishu_real_secret_value_112233');
+      expect(resText).not.toContain('TELEGRAM_REAL_SECRET_4455');
+      expect(resText).not.toContain('imap_real_app_password_7788');
+      expect(resText).not.toContain('caldav_real_app_password_3344');
+    }
+
+    // 3. PATCH /api/config with empty string "" or masked "••••••••" on secret fields MUST NOT wipe secrets or ${ENV_VAR} placeholders
+    const patchRes = await fetch(`${baseUrl}/api/config`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Kimino-Csrf': '1',
+      },
+      body: JSON.stringify({
+        channels: {
+          feishu: { enabled: true, appId: 'cli_updated_id', appSecret: '' },
+          telegram: { enabled: true, botToken: '••••••••' },
+        },
+        mail: {
+          enabled: true,
+          accounts: [
+            {
+              id: 'primary',
+              label: 'Updated Mail',
+              enabled: true,
+              email: 'owner@example.com',
+              imap: {
+                host: 'imap.fastmail.com',
+                port: 993,
+                secure: true,
+                user: 'owner@example.com',
+                password: '',
+              },
+            },
+          ],
+        },
+        calendar: {
+          enabled: true,
+          providers: [
+            {
+              id: 'icloud',
+              label: 'Updated iCloud',
+              enabled: true,
+              serverUrl: 'https://caldav.icloud.com',
+              username: 'owner@example.com',
+              password: 'cal••••••••3344',
+            },
+          ],
+        },
+      }),
+    });
+    expect(patchRes.status).toBe(200);
+
+    const savedYaml = fs.readFileSync(ws.configPath, 'utf8');
+    expect(savedYaml).toContain('${FEISHU_APP_SECRET}');
+    expect(savedYaml).toContain('${TELEGRAM_BOT_TOKEN}');
+    expect(savedYaml).toContain('${MAIL_PRIMARY_PASSWORD}');
+    expect(savedYaml).toContain('${CALDAV_ICLOUD_APP_PASSWORD}');
+    expect(host.config.channels.feishu.appId).toBe('cli_updated_id');
+    expect(host.config.channels.feishu.appSecret).toBe('feishu_real_secret_value_112233');
+    expect(host.config.channels.telegram.botToken).toBe('998877:TELEGRAM_REAL_SECRET_4455');
+    expect(host.config.mail.accounts[0]?.imap.host).toBe('imap.fastmail.com');
+    expect(host.config.mail.accounts[0]?.imap.password).toBe('imap_real_app_password_7788');
+    expect(host.config.calendar.providers[0]?.password).toBe('caldav_real_app_password_3344');
+  });
+
+  it('blocks absolute/backslash/non-image sticker escapes even when SoulService is mounted, blocks filesystem/binary config patches, and sanitizes XSS links', async () => {
+    const ws = createWorkspace();
+    const secretOutsideFile = path.join(ws.rootDir, 'secret-outside.webp');
+    fs.writeFileSync(secretOutsideFile, 'OUTSIDE_SECRET_BYTES', 'utf8');
+    fs.writeFileSync(path.join(ws.portraitDir, '.env'), 'SECRET_IN_PORTRAIT=1', 'utf8');
+
+    // Configure absolute path escape, Windows backslash escape, and non-image extension
+    fs.writeFileSync(
+      ws.configPath,
+      [
+        'soul:',
+        '  displayName: "Lyra"',
+        '  assets:',
+        `    pixelAvatarDir: ${JSON.stringify(ws.pixelAvatarDir)}`,
+        `    portraitDir: ${JSON.stringify(ws.portraitDir)}`,
+        '    stickers:',
+        `      ack_peace: ${JSON.stringify(secretOutsideFile)}`,
+        '      question_chin: "..\\\\..\\\\secret-outside.webp"',
+        '      protest_pout: ".env"',
+        'paths:',
+        `  vaultDir: ${JSON.stringify(path.join(ws.rootDir, 'vault'))}`,
+        `  runtimeDir: ${JSON.stringify(path.join(ws.rootDir, 'runtime'))}`,
+        `  statePath: ${JSON.stringify(path.join(ws.rootDir, 'runtime', 'state.json'))}`,
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const isolatedEnv: NodeJS.ProcessEnv = {};
+    const host = new KiminoHost({
+      configOptions: { configPath: ws.configPath, envPath: ws.envPath, env: isolatedEnv },
+    });
+    activeHosts.push(host);
+    await host.start();
+    await host.registerPlugin(SoulPlugin, { proactive: { enableSchedules: false } });
+    await host.registerPlugin(WebUiPlugin, { port: 0, liveEnv: isolatedEnv });
+
+    const baseUrl = host.ctx.get(KIMINO_WEBUI_SERVICE)!.getBaseUrl();
+
+    // 1. Absolute sticker path outside portraitDir -> 403
+    expect((await fetch(`${baseUrl}/api/soul/assets/sticker/ack_peace`)).status).toBe(403);
+    // 2. Windows backslash traversal -> 403
+    expect((await fetch(`${baseUrl}/api/soul/assets/sticker/question_chin`)).status).toBe(403);
+    // 3. Disallowed non-image extension (.env) -> 403
+    expect((await fetch(`${baseUrl}/api/soul/assets/sticker/protest_pout`)).status).toBe(403);
+    // 4. Windows drive-letter static path attempt -> 403
+    expect((await fetch(`${baseUrl}/C:/Windows/win.ini`)).status).toBe(403);
+
+    // 5. PATCH /api/config cannot repoint soul.assets, disable soul.writeLock, or replace binary commands
+    for (const forbiddenPatch of [
+      { soul: { assets: { portraitDir: ws.rootDir } } },
+      { soul: { writeLock: false } },
+      { speech: { ffmpegBin: 'ffmpeg & calc' } },
+      { workers: { drivers: { agy: { command: 'evil' } } } },
+    ]) {
+      const res = await fetch(`${baseUrl}/api/config`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Kimino-Csrf': '1',
+        },
+        body: JSON.stringify(forbiddenPatch),
+      });
+      expect(res.status).toBe(403);
+    }
+
+    // 6. Frontend XSS & DeepLink URI sanitizer tests
+    expect(escapeHtml('<img src=x onerror="alert(1)">')).toBe(
+      '&lt;img src=x onerror=&quot;alert(1)&quot;&gt;',
+    );
+    expect(sanitizeSafeExternalHref('javascript:alert(document.domain)')).toBeNull();
+    expect(sanitizeSafeExternalHref('  JAVASCRIPT:fetch("/api/secrets") ')).toBeNull();
+    expect(sanitizeSafeExternalHref('data:text/html,<script>alert(1)</script>')).toBeNull();
+    expect(sanitizeSafeExternalHref('file:///etc/passwd')).toBeNull();
+    expect(sanitizeSafeExternalHref('bilibili://opus/99887766')).toBe('bilibili://opus/99887766');
+    expect(sanitizeSafeExternalHref('https://www.bilibili.com/video/BV1xx411c7mD')).toBe(
+      'https://www.bilibili.com/video/BV1xx411c7mD',
+    );
   });
 });
